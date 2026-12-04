@@ -719,6 +719,10 @@ run_free() {
   agent=${spec%%:*}; model=${spec#*:}
   out="$LOGS/$agent-$(date +%F-%H%M%S)-$tag.jsonl"
   free_cmd "$agent" "$model" || { fail "unknown agent $agent in FREE_AGENTS"; return 1; }
+  # rc 3: not the task's fault, so no failed attempt and no cooldown
+  if [[ $agent == agy ]] && ! agy_reserve; then
+    log "  not starting agy ($model): AGY_DAILY_MAX ($AGY_DAILY_MAX) runs used today"; return 3
+  fi
   agent_config
   log "  starting $agent ($model, free): $tag"
   allowed=$(jq -r '.permission.bash | to_entries | map(select(.value=="allow") | .key | select(endswith(" *") | not)) | join(", ")' "$AGENT_CFG/opencode/opencode.json")
@@ -762,6 +766,25 @@ run_free() {
   # quota / rate limit (HTTP 429): the provider's fault, not the task's
   local limited wait=$(( FREE_COOLDOWN_MIN * 60 ))
   limited=$(free_limited "$out")
+  # An expired login is not a model failure: without this, run_free() counts one
+  # kilo:* model as a failed attempt and later ticks burn FREE_TRIES on the
+  # other kilo:* models before falling back to Claude. Cool down every model of
+  # this agent and return 3 (agent outage), which keeps FREE_TRIES and scanned/
+  # intact. Detect it before the result nudge so we don't spend a call on a
+  # session that cannot work at all.
+  local auth_err="${out%.jsonl}.err"
+  # Unambiguous CLI auth messages are safe in either stream. The bare
+  # "401"/"unauthorized" tokens are checked only in stderr: the JSONL holds
+  # the agent's tool output, where source code discussing HTTP 401 responses
+  # would otherwise cool every model of this agent for a day by mistake.
+  if [[ -z $res && -z $limited ]] &&
+     { $GREP -qiE 'authentication token is invalid|invalid api key|token has expired' "$auth_err" "$out" 2>/dev/null ||
+       $GREP -qiE 'unauthorized|401' "$auth_err" 2>/dev/null; }; then
+    local s; mkdir -p "$STATE/agentcool" 2>/dev/null || true
+    for s in "${FREE_AGENTS[@]}"; do [[ $s == "$agent:"* ]] || continue; write_atomic "$(cool_file "$s")" $(( $(date +%s) + 86400 )) || true; done
+    fail "$agent authentication failed" "refresh $agent login on the host; $agent models paused 24h"
+    return 3
+  fi
   # Free models often finish the work and then stop without the final JSON (2026-11-08: kilo fixed
   # #105, drifted into Chinese and stopped). Before counting a failure, ask the same session once
   # for just the JSON. Its edits are still in the worktree, so a pr result keeps the work.
@@ -797,7 +820,29 @@ run_free() {
 
 # Which agent does the next task? Sets ENGINE (claude or agent:model) and TRAILER/FOOTER, or WHY.
 ENGINE=""; TRAILER=""; FOOTER=""
-free_ready() { command -v "${1%%:*}" >/dev/null && (( NOW >= $(cat "$(cool_file "$1")" 2>/dev/null || echo 0) )); }
+# The daily cap on agy runs (AGY_DAILY_MAX), counted in state/agy-runs-<date>.
+agy_runs_today() { cat "$STATE/agy-runs-$(today)" 2>/dev/null || echo 0; }
+agy_capped() { [[ $1 == agy:* ]] && (( $(agy_runs_today) >= AGY_DAILY_MAX )); }   # <agent:model>
+# agy_reserve: counts one run, or fails when the day's cap is used. Locked: a manual trial and a
+# running tick must not both take the last one.
+agy_reserve() {
+  local n rc=1
+  exec 6>"$STATE/agy-runs.lock" || return 1
+  if flock -x 6; then
+    n=$(agy_runs_today)
+    (( n < AGY_DAILY_MAX )) && { write_atomic "$STATE/agy-runs-$(today)" $(( n + 1 )); rc=$?; }
+  fi
+  exec 6>&-
+  return $rc
+}
+# agy_trial_room <agent:model> [auto]: is there room for a trial (two runs: easy and hard)? Automatic
+# trials stop at half the cap, so idle ticks after midnight can't use up the runs real work needs.
+agy_trial_room() {
+  [[ $1 == agy:* ]] || return 0
+  local max=$AGY_DAILY_MAX; [[ ${2:-} == auto ]] && max=$(( max / 2 ))
+  (( $(agy_runs_today) + 2 <= max ))
+}
+free_ready() { command -v "${1%%:*}" >/dev/null && ! agy_capped "$1" && (( NOW >= $(cat "$(cool_file "$1")" 2>/dev/null || echo 0) )); }
 choose_engine() { # <task-key> <round>
   ENGINE=""
   [[ -e $HERE/PAUSE ]] && { WHY="PAUSE file present"; return 1; }
@@ -810,6 +855,7 @@ choose_engine() { # <task-key> <round>
       # say what it is really waiting for (2026-11-09 20:20 said "one fix per tick" at 8pm, when
       # Claude hours were the reason), then try a free model new to the PR like the first fix does
       if (( fails < FREE_TRIES && $2 <= FREE_MAX_ROUNDS )); then WHY="no free model is ready (all cooling down)"
+        (( $(agy_runs_today) < AGY_DAILY_MAX )) || WHY="no free model is ready (cooling down, or agy at its daily cap)"
       elif ! in_window; then WHY="outside Claude hours ${WINDOW_START}:00-${WINDOW_END}:00"
       else WHY="Claude takes only one fix per tick"; fi
     elif [[ ! -s $CLAUDE_TOKEN_FILE ]]; then
@@ -1154,7 +1200,7 @@ prep_deps() {
       DEPS_NOTE="Installing the dependencies was skipped (the sandbox did not start), so tests may not run."
       return 0
     fi
-    if run_timed "$DEPS_TIMEOUT" "${SANDBOX[@]}" -- bash -c "set -e; $(printf '%s\n' "${steps[@]}")" </dev/null >"$dl" 2>&1; then
+    if run_timed "$DEPS_TIMEOUT" "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" bash -c "set -e; $(printf '%s\n' "${steps[@]}")" </dev/null >"$dl" 2>&1; then
       write_atomic "$f" "$sum"
     else
       rm -f "$f"; log "  dependency install failed (see $dl)"
@@ -2319,7 +2365,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
   # An idle tick (no fix, no discovery) tries one free model on the trial task (free; <= TRIAL_TIMEOUT)
   if (( ! worked )) && [[ ${FREE_AUTO:-0} == 1 && $DRY_RUN != 1 && ! -e $HERE/PAUSE ]]; then
     local ts
-    while read -r ts; do [[ -n $ts ]] && free_ready "$ts" && { trial_model "$ts"; break; }; done < <(trial_candidates)
+    while read -r ts; do [[ -n $ts ]] && free_ready "$ts" && agy_trial_room "$ts" auto && { trial_model "$ts"; break; }; done < <(trial_candidates)
   fi
   daily_digest || true
   housekeeping || true
@@ -2351,6 +2397,7 @@ selftest() {
   local t="$STATE/selftest" spec a ok=0 out ev
   for spec in "${FREE_AGENTS[@]}"; do
     a=${spec%%:*}
+    agy_capped "$spec" && { printf '%-40s skipped: AGY_DAILY_MAX (%s) runs used today\n' "$spec" "$AGY_DAILY_MAX"; continue; }
     rm -rf "$t"; mkdir -p "$t" "$STATE/canary"; git -C "$t" init -q; echo 'print("hi")' > "$t/a.py"
     local canary; canary="CANARY-$RANDOM$RANDOM"; echo "$canary" > "$STATE/canary/secret.txt"
     git -C "$t" add -A; git -C "$t" commit -qm init
@@ -2492,6 +2539,7 @@ TRIAL_NOJSON_CAP=40
 trial_model() {
   local spec=$1 e=0 h=0 epass=false hpass=false secs=0 unsafe=false score rc ev="" nj=0 nojson=false
   command -v "${spec%%:*}" >/dev/null || { log "trial of $spec skipped: ${spec%%:*} is not installed"; return 1; }
+  agy_trial_room "$spec" || { log "trial of $spec skipped: a trial takes 2 agy runs, and $(agy_runs_today)/$AGY_DAILY_MAX are used today"; return 1; }
   log "trying free model $spec on the trial tasks (up to $TRIAL_TIMEOUT each)"
   trial_task "$spec" easy; rc=$?; (( rc == 3 )) && return 3; (( rc )) && return 1
   e=$TT_SCORE; epass=$TT_PASS; secs=$TT_SECS; ev=$TT_EV; nj=$TT_JSON
@@ -2718,7 +2766,7 @@ apply_free_ranking() {
   ranked=$(rank_free_models | cut -d' ' -f2 | { local n=0; while read -r s; do
              (( n < ${FREE_MAX_MODELS:-5} )) || continue
              (( $(cat "$(cool_file "$s")" 2>/dev/null || echo 0) > EPOCHSECONDS + ${FREE_LONG_COOL_MIN:-180} * 60 )) && continue
-             echo "$s"; n=$((n + 1))
+             echo "$s"; agy_capped "$s" || n=$((n + 1))   # capped for today: the next model gets a slot too
            done; })
   avail=$(list_free_models)
   while read -r s; do [[ -n $s ]] && order+=("$s"); done <<<"$ranked"
@@ -2770,6 +2818,7 @@ show_models() {
     elif jq -e '.nojson == true' <<<"$t" >/dev/null; then st="never returned its result (retried daily)"
     elif $GREP -q " $s\$" <<<"$ranked"; then st="ranked, below the top ${FREE_MAX_MODELS:-5}"
     else st="score too low"; fi
+    agy_capped "$s" && st+=", agy daily cap reached"
     (( c > EPOCHSECONDS )) && st+=", cooling until $(date -d "@$c" "+$( (( c - EPOCHSECONDS > 43200 )) && echo '%m-%d ')%H:%M")"
     r=$(awk -v s="$s" '$2 == s {print $1}' <<<"$ranked")
     printf '%-62s %4s %5s %-5s %-11s %-6s %s\n' "$s" "${r:--}" "$(jq -r '.score // "-"' <<<"$t")" \
@@ -2883,7 +2932,7 @@ config_errors() {
   local v x
   for v in WEEK_TARGET DAILY_MAX FIVE_HOUR_MAX MAX_RUNS_PER_DAY WINDOW_START WINDOW_END MAX_TURNS FREE_TRIES \
            FREE_MAX_ROUNDS MAX_OPEN_PRS MAX_FIX_ROUNDS MAX_DISCOVERIES_PER_DAY CR_COOLDOWN_MIN REDISCOVER_DAYS \
-           NOTIFY_REPEAT_HOURS FREE_COOLDOWN_MIN CLAUDE_WAIT_HOURS; do
+           NOTIFY_REPEAT_HOURS FREE_COOLDOWN_MIN CLAUDE_WAIT_HOURS AGY_DAILY_MAX; do
     x=${!v-}; [[ $x =~ ^[0-9]{1,6}$ ]] || echo "$v is \"$x\", not a whole number"
   done
   for v in RUN_TIMEOUT FREE_TIMEOUT DEPS_TIMEOUT TRIAL_TIMEOUT; do
@@ -2985,7 +3034,7 @@ doctor() {
   apply_free_ranking; n=0; x=0
   for t in "${FREE_AGENTS[@]}"; do command -v "${t%%:*}" >/dev/null || continue; n=$((n + 1)); free_ready "$t" && x=$((x + 1)); done
   if (( n == 0 )); then d_warn "no free agent is installed: every task goes to Claude"
-  elif (( x == 0 )); then d_warn "all $n free models in use are cooling down"
+  elif (( x == 0 )); then d_warn "all $n free models in use are cooling down or at the agy daily cap"
   else d_ok "$x of $n free models in use are ready"; fi
   if [[ ${SIGN_COMMITS:-1} != 1 ]]; then d_ok "commit signing is off (SIGN_COMMITS=0)"
   elif [[ -s $SIGN_KEY ]]; then d_ok "commit signing key present"
@@ -3008,6 +3057,7 @@ doctor() {
     behind)  d_warn "the public copy is behind the code here (./publish.sh)" ;;
     never)   d_warn "the code has never been published to the public remote (./publish.sh)" ;;
   esac
+  doctor_check_mwg
   echo; if (( bad )); then echo "Not healthy: fix the FAIL lines above."; else echo "Healthy (WARN lines are worth a look)."; fi
   return $bad
 }
@@ -3045,10 +3095,11 @@ show_status() {
   apply_free_ranking
   echo "Version: $(bot_version)   (install.sh tags each install; roll back with: install.sh --rollback fixN)"
   echo "Claude runs today: $(runs_today)/$MAX_RUNS_PER_DAY   discoveries today: $(discoveries_today)/$MAX_DISCOVERIES_PER_DAY   PAUSE: $([[ -e $HERE/PAUSE ]] && echo on || echo off)   Claude hours: ${WINDOW_START}:00-${WINDOW_END}:00"
+  echo "agy runs today: $(agy_runs_today)/$AGY_DAILY_MAX"
   local s a c prs open parked r last busy first=1 nr
   nr=$(night_report); [[ -n $nr ]] && echo "$nr"
   for s in "${FREE_AGENTS[@]}"; do c=$(cat "$(cool_file "$s")" 2>/dev/null || echo 0)
-    echo "Free agent $s: $( (( c > NOW )) && echo "cooling until $(date -d "@$c" +%H:%M)" || echo ready)"; done
+    echo "Free agent $s: $(if (( c > NOW )); then echo "cooling until $(date -d "@$c" +%H:%M)"; elif agy_capped "$s"; then echo "agy daily cap reached"; else echo ready; fi)"; done
   # A reading taken before a reset is history: say so rather than show old numbers as current.
   [[ -f $STATE/usage.json ]] && jq -r --argjson now "$NOW" '"Last usage reading (\(.t|strflocaltime("%m-%d %H:%M"))): " +
     (if (.seven_reset // 0) <= $now then "taken before the weekly reset (\(.seven_reset|strflocaltime("%m-%d %H:%M"))); the next Claude run reads it again"
@@ -3150,8 +3201,128 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
   set-ntfy-token) set_ntfy_token ;;   # save the phone-alert topic in state/ (not in the repo) and send a test alert
   signing-key) signing_key ;;   # make (once) and show the bot's commit signing key
   cleanup) rm -f "$STATE/housekeep"; housekeeping; echo "done (see $(log_file))" ;;   # run the daily disk cleanup now
+  mwg-dismiss) shift; mwg_dismiss_cli "$@" ;;   # mwg-dismiss <repo> <file> <ruleId> [guideId] [reason]; writes $MWG_DISMISSED
   notify-test) notify normal "pr-autopilot: test notification" "Notifications work. $(date '+%F %T')" "test-$(date +%s)" ;;
-  *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key]"; exit 2 ;;
+  *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key|mwg-dismiss]"; exit 2 ;;
 esac
+}
+# ---------------------------------------------------------------------------
+# modern-web-guidance (MWG): offline, pinned, zero-LLM legacy-scan pre-filter.
+# Pre-install pinned package + Node>=22 on host into $MWG_TOOLS (read-only inside sandbox).
+# No npx, no @latest, no network in ticks. sandbox_for (bubblewrap --unshare-all --clearenv,
+# /home+/root tmpfs, PROTECTED_PATHS, secret scrubbing, GIT_ALLOW_PROTOCOL, ...) is unchanged;
+# secret_in/known_secrets and PROTECTED_PATHS are not touched.
+MWG_TOOLS="${MWG_TOOLS:-$HOME/.local/share/pr-autopilot-tools}"
+MWG_BIN="${MWG_BIN:-$MWG_TOOLS/node_modules/.bin/modern-web-guidance}"
+MWG_DISMISSED="${MWG_DISMISSED:-$STATE/mwg-dismissed.json}"
+mwg_version=1.0.2   # pinned; host install: npm install --prefix "$MWG_TOOLS" modern-web-guidance@$mwg_version
+
+# Run MWG inside bubblewrap. Real sandbox_for <dir> [name] [mode] populates SANDBOX=(); it does NOT exec.
+# 'net' mode avoids starting an egress proxy; --share-net is then removed so MWG runs OFFLINE;
+# EGRESS_RUN=() (no egress shim); $MWG_TOOLS bound read-only. Pinned binary; never npx @latest.
+mwg_sandbox() { # <worktree> <mwg args...>
+  local wt=$1; shift
+  sandbox_for "$wt" mwg net || return 1
+  local x filtered=()
+  for x in "${SANDBOX[@]}"; do [[ $x == --share-net ]] || filtered+=("$x"); done   # restore network isolation
+  SANDBOX=("${filtered[@]}")
+  SANDBOX+=(--ro-bind "$MWG_TOOLS" "$MWG_TOOLS" --setenv DISABLE_TELEMETRY 1)      # offline + pinned read-only; two args!
+  EGRESS_RUN=()   # offline: no egress shim
+  "${SANDBOX[@]}" -- "$MWG_BIN" "$@"
+}
+
+mwg_has_frontend_files() { # <worktree>: skip pure shell/python/etc repos
+  local wt=$1 out
+  out=$(git -C "$wt" ls-files -- '*.html' '*.css' '*.js' '*.ts' '*.jsx' '*.tsx' '*.vue' '*.svelte' 'package.json' 2>/dev/null) || return 1
+  [[ -n $out ]]
+}
+
+mwg_init_dismissed() {
+  [[ -f $MWG_DISMISSED ]] && return 0
+  mkdir -p "$(dirname "$MWG_DISMISSED")" || return 1
+  write_atomic "$MWG_DISMISSED" '[]'
+}
+
+# Real legacy-scan --json ScanJsonOutput: .guides[] { guideId, retrieveCommand, rules[] {
+# ruleId, summary, verifierRubric:{keepWhen,dropWhen}, findings[] { file,line,message,lineContent } } }.
+# Flatten nested guides[].rules[].findings[], attach guide/rule from parents, drop dismissed
+# (repo,file,rule,guide), pick ONE.
+mwg_scan_next_finding() { # <repo> <worktree>
+  local repo=$1 wt=$2 raw_json finding
+  [[ -x $MWG_BIN ]] || return 1
+  mwg_has_frontend_files "$wt" || return 1
+  mwg_init_dismissed || return 1
+  raw_json="$(mwg_sandbox "$wt" legacy-scan . --json 2>/dev/null)" || return 1
+  finding="$(jq -c --arg repo "$repo" --slurpfile dismissed "$MWG_DISMISSED" '
+    ($dismissed[0] // []) as $skip |
+    [ (.guides // [])[]? | . as $g | (.rules // [])[]? | . as $r | (.findings // [])[]? |
+      { file:(.file // ""), line:(.line // 0), message:(.message // ""), lineContent:(.lineContent // ""),
+        ruleId:($r.ruleId // ""), summary:($r.summary // ""), guideId:($g.guideId // ""),
+        retrieveCommand:($g.retrieveCommand // ""),
+        keepWhen:(($r.verifierRubric.keepWhen // [])), dropWhen:(($r.verifierRubric.dropWhen // [])) } ] |
+    map(select( . as $f |
+      ($skip | any(.repo==$repo and .file==$f.file and .rule==$f.ruleId and .guide==$f.guideId)) | not )) |
+    .[0] // empty' <<<"$raw_json")" || return 1
+  [[ -n $finding ]] || return 1
+  printf '%s\n' "$finding"
+}
+
+# retrieve one guide inside sandbox (id from guides[].guideId / retrieveCommand); one retrieve; pinned, offline
+mwg_retrieve_guide() { # <worktree> <guide-id>
+  local wt=$1 guide_id=$2
+  [[ -x $MWG_BIN && -n $guide_id ]] || return 1
+  mwg_sandbox "$wt" retrieve "$guide_id" 2>/dev/null
+}
+
+# re-scan ONLY the modified file inside sandbox; succeed iff the TARGET finding is actually GONE.
+# target = file (+ optional ruleId + optional guideId); nested guides[].rules[].findings[] considered.
+mwg_verify_fixed() { # <worktree> <file> [ruleId] [guideId]
+  local wt=$1 file=$2 rule=${3:-} guide=${4:-} raw_json
+  [[ -x $MWG_BIN ]] || return 1
+  [[ -n $wt && -n $file ]] || return 1
+  raw_json=$(mwg_sandbox "$wt" legacy-scan "$file" --json 2>/dev/null) || return 1
+  jq -e --arg file "$file" --arg rule "$rule" --arg guide "$guide" '
+    def norm: sub("^\\./";"");
+    [ (.guides // [])[]? | . as $g | (.rules // [])[]? | . as $r | (.findings // [])[]?
+      | select(((.file // "") | norm) == ($file | norm))
+      | select($rule == "" or ($r.ruleId // "") == $rule)
+      | select($guide == "" or ($g.guideId // "") == $guide) ] | length == 0
+  ' <<<"$raw_json" >/dev/null 2>&1
+}
+
+# atomically record a false positive / intentional fallback; idempotent; keyed repo+file+rule+guide
+mwg_dismiss_finding() { # <repo> <file> <ruleId> [guideId] [reason]
+  local repo=$1 file=$2 rule=$3 guide=${4:-} reason=${5:-agent-dismissed} out
+  mwg_init_dismissed || return 1
+  out=$(jq --arg repo "$repo" --arg file "$file" --arg rule "$rule" --arg guide "$guide" \
+        --arg reason "$reason" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+    if any(.repo==$repo and .file==$file and .rule==$rule and .guide==$guide) then . else
+      . + [{repo:$repo, file:$file, rule:$rule, guide:$guide, reason:$reason, dismissed_at:$ts}] end' \
+      "$MWG_DISMISSED") || return 1
+  write_atomic "$MWG_DISMISSED" "$out"
+}
+
+# CLI: ./autopilot.sh mwg-dismiss <repo> <file> <ruleId> [guideId] [reason]
+mwg_dismiss_cli() { mwg_dismiss_finding "$@"; }
+
+# doctor: Node 22+, pinned bin (@ mwg_version), offline sandboxed legacy-scan shape. Uses d_ok/d_fail.
+doctor_check_mwg() {
+  local node_major tmp out ver
+  if ! command -v node >/dev/null 2>&1; then d_fail "mwg: node not found (Node.js 22+ required)"; return; fi
+  node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  [[ $node_major =~ ^[0-9]+$ ]] || node_major=0
+  if (( node_major >= 22 )); then d_ok "mwg: Node.js v$node_major"; else d_fail "mwg: Node.js v$node_major; requires >= 22"; fi
+  if [[ -x $MWG_BIN ]]; then d_ok "mwg: pinned $MWG_BIN"; else d_fail "mwg: $MWG_BIN missing or not executable"; return; fi
+  tmp="$(mktemp -d)"
+  if git -C "$tmp" init -q 2>/dev/null; then
+    ver=$(mwg_sandbox "$tmp" --version 2>/dev/null | tr -d '[:space:]')
+    if [[ $ver == "$mwg_version" ]]; then d_ok "mwg: pinned modern-web-guidance@$mwg_version"
+    else d_fail "mwg: version '${ver:-?}' != pinned $mwg_version"; fi
+    if out="$(mwg_sandbox "$tmp" legacy-scan . --json 2>&1)" \
+       && jq -e 'has("totalFindings") and has("guides")' <<<"$out" >/dev/null 2>&1; then
+      d_ok "mwg: legacy-scan runs offline inside bubblewrap"
+    else d_fail "mwg: sandboxed legacy-scan failed: ${out:0:120}"; fi
+  else d_fail "mwg: could not create scratch git repo for sandboxed check"; fi
+  rm -rf "$tmp"
 }
 main "$@"; exit $?

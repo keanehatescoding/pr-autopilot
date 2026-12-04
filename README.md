@@ -26,6 +26,9 @@ Runs every 20 min (systemd user timer). Each tick:
 1. **Free agents first, any hour:** the free models of opencode, kilo, agy and vibe, best first by their trial scores
    and live results (`./autopilot.sh models`). These cost no Claude usage. A model that errors or returns garbage is
    skipped for 60 min (longer when its provider names a quota reset), so the next one is tried.
+   agy models draw on the quota of the Google account the bot signed in with, so at most `AGY_DAILY_MAX` (6) agy
+   runs start per day. At the cap they are skipped until midnight, and the next model (or Claude, under its own
+   rules) takes the task. Trials and `selftest` count; automatic trials use at most half the cap.
 2. **Claude (Sonnet) as fallback, only when the budget allows:** it takes over a task after 2 failed free attempts
    (no result, no changes, asked for a human, unsafe commit), and does fix rounds 4–5 of a PR.
 The merge rule is the same whoever wrote the code.

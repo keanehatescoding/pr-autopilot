@@ -781,9 +781,9 @@ secretkeep() ( root=$(mktemp -d); STATE=$root/state; mkdir -p "$STATE"; WT_DIR=$
          mkdir -p "$WT_DIR/config"; for x in id_rsa deploy.pem .netrc config/prod.env credentials.json; do echo S > "$WT_DIR/$x"; done
          echo work > "$WT_DIR/notes.txt"
          commit_leftovers "$WT_DIR" "agent work" >/dev/null 2>&1; rc=$?
-         echo "$rc|$(git -C "$WT_DIR" log --name-only --format= -1 | sort | tr '\n' ' ')|$(git -C "$WT_DIR" ls-files --others --exclude-standard | sort | tr '\n' ' ')"
+         echo "$rc|$(git -C "$WT_DIR" log --name-only --format= -1 | LC_ALL=C sort | tr '\n' ' ')|$(git -C "$WT_DIR" ls-files --others --exclude-standard | LC_ALL=C sort | tr '\n' ' ')"
          rm -rf "$root" )
-eq "leftover secret-shaped files: only the ordinary file is committed" "0|notes.txt |config/prod.env credentials.json deploy.pem id_rsa .netrc " "$(secretkeep)"
+eq "leftover secret-shaped files: only the ordinary file is committed" "0|notes.txt |.netrc config/prod.env credentials.json deploy.pem id_rsa " "$(secretkeep)"
 # fix78: a bwrap mount-point placeholder (0-byte untracked protected path) must never poison a
 # leftover commit, and any placeholder the sandbox creates must be removed when the run ends.
 leftover_placeholders() ( root=$(mktemp -d); STATE=$root/state; mkdir -p "$STATE"; WT_DIR=$root/wt
@@ -856,6 +856,171 @@ eq "housekeeping: dependency caches are bounded too" "2" "$(grep -c 'STATE/deps-
 eq "agy settings: concurrent grants are serialized" "1" "$(grep -c 'flock -x 7' "$SRC")"
 eq "tick: the stderr tee is flushed before returning" "5" \
   "$(grep -c 'tick_stderr_restore' "$SRC")"
+# ---- agy daily cap (AGY_DAILY_MAX) ----------------------------------------------------------
+cap() ( # <used today> <max> <command...>: runs it with that counter; "agy" counts as installed
+  AGY_DAILY_MAX=$2; NOW=$EPOCHSECONDS; rm -rf "$STATE/agentcool"; mkdir -p "$STATE/agentcool"
+  echo "$1" > "$STATE/agy-runs-$(today)"; shift 2
+  command() { [[ $1 == -v ]] && return 0; builtin command "$@"; }
+  "$@"; r=$?; rm -f "$STATE/agy-runs-$(today)"; return $r )
+# earlier sections stub free_ready: take the real one from the script again
+eval "$(sed -n '/^free_ready() {/p' "$SRC")"
+ok  "agy cap: room left, model ready"           cap 5 6 free_ready agy:m
+no  "agy cap: used up, model not ready"         cap 6 6 free_ready agy:m
+ok  "agy cap: other agents are not capped"      cap 6 6 free_ready kilo:m
+no  "agy cap: 0 means no agy runs"              cap 0 0 free_ready agy:m
+res() { agy_reserve; local a=$?; agy_reserve; echo "$a$? $(agy_runs_today)"; }
+eq  "agy cap: the last run can be taken once"   "01 6" "$(cap 5 6 res)"
+nostart() { agent_config() { echo started >> "$W/agy_started"; }; log() { :; }; rm -f "$W/agy_started" "$(cool_file agy:m)"
+  echo p | run_free agy:m "$W" '{}' fix-x >/dev/null 2>&1; echo "$? $([[ -e $W/agy_started || -e $(cool_file agy:m) ]] && echo touched || echo untouched) $(agy_runs_today)"; }
+eq  "agy cap: a capped run never starts, rc 3"  "3 untouched 6" "$(cap 6 6 nostart)"
+ok  "agy cap: manual trial with 2 runs left"    cap 4 6 agy_trial_room agy:m
+no  "agy cap: manual trial with 1 run left"     cap 5 6 agy_trial_room agy:m
+ok  "agy cap: automatic trial in the first half" cap 1 6 agy_trial_room agy:m auto
+no  "agy cap: automatic trial past half"        cap 2 6 agy_trial_room agy:m auto
+ok  "agy cap: trials of other agents unlimited" cap 6 6 agy_trial_room kilo:m auto
+slots() { FREE_AUTO=1 FREE_MAX_MODELS=1; FREE_LISTED=(); FREE_AGENTS=()
+  rank_free_models() { printf '90 agy:a\n80 kilo:b\n70 kilo:c\n'; }; list_free_models() { printf 'agy:a\nkilo:b\nkilo:c\n'; }
+  apply_free_ranking; echo "${FREE_AGENTS[*]}"; }
+eval "$(sed -n '/^apply_free_ranking() {/,/^}/p' "$SRC")"
+eq  "agy cap: under it, the top slot is agy's"  "agy:a" "$(cap 0 6 slots)"
+eq  "agy cap: at it, the next model gets a slot too" "agy:a kilo:b" "$(cap 6 6 slots)"
+capst() { load_prs() { echo '[]'; }; apply_free_ranking() { :; }; night_report() { :; }; refresh_repos() { :; }
+  FREE_AGENTS=(agy:m); : > "$STATE/repos.txt"; show_status 2>/dev/null; }
+s=$(cap 6 6 capst)
+has "agy cap: status shows the count"           "agy runs today: 6/6" "$s"
+has "agy cap: status shows the model capped"    "Free agent agy:m: agy daily cap reached" "$s"
+has "agy cap: bad setting reported"             'AGY_DAILY_MAX is "", not a whole number' "$(AGY_DAILY_MAX=""; config_errors)"
+rm -f "$STATE/repos.txt"
+# fix79 (ported): expired/invalid agent login is an agent outage (rc 3), not a failed attempt;
+# every model of that agent cools 24h, and no result nudge is spent.
+auth_fail() ( root=$(mktemp -d); STATE=$root; LOGS=$root; FREE_AGENTS=(kilo:a kilo:b other:c); NOW=$EPOCHSECONDS
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; notify() { :; }; fail() { :; }
+  free_step() { local out=$3; : > "$out"; printf 'invalid api key\n' > "${out%.jsonl}.err"; return 1; }
+  free_result() { return 0; }; free_limited() { return 0; }; free_tools() { return 0; }; free_session() { return 0; }
+  echo p | run_free kilo:a "$root" '{}' fix-x >/dev/null 2>&1; rc=$?
+  a=$(cat "$(cool_file kilo:a)" 2>/dev/null || echo 0); b=$(cat "$(cool_file kilo:b)" 2>/dev/null || echo 0); o=$(cat "$(cool_file other:c)" 2>/dev/null || echo 0)
+  ff=0; [[ -n $(find "$STATE" -path '*/freefail/*' -type f -print -quit 2>/dev/null) ]] && ff=1
+  printf '%s|%s|%s|%s|%s|%s\n' "$rc" "$(( a > NOW + 86000 ))" "$(( b > NOW + 86000 ))" "$(( o > NOW + 86000 ))" "$ff" "$([[ -e $root/agentcool ]] && echo atomic)"; rm -rf "$root" )
+eq "agent auth failure: rc3, all agent models cool 24h, no freefailed" "3|1|1|0|0|atomic" "$(auth_fail)"
+
+# ---- modern-web-guidance (MWG): offline, pinned; nested guides[].rules[].findings[]; target-gone; doctor ----
+# mwg_sandbox: real signature, OFFLINE + read-only pinned tools + correct --setenv; sandbox_for + bwrap stubbed.
+mwgsandbox() ( d=$(mktemp -d); SANDBOX_ARGS="$d/args";
+  sandbox_for() { SANDBOX=(bwrap --unshare-all --clearenv --share-net --ro-bind /x /x); EGRESS_RUN=(/usr/bin/bash -c shim egress); return 0; }
+  bwrap() { printf '%s\n' "$@" > "$SANDBOX_ARGS"; return 0; }
+  MWG_TOOLS=/mwg-tools; MWG_BIN=/mwg-tools/node_modules/.bin/modern-web-guidance
+  mwg_sandbox /tmp/fake-wt legacy-scan . --json >/dev/null 2>&1
+  share=0; grep -qx -- --share-net "$SANDBOX_ARGS" && share=1
+  robind=0; grep -qx -- '--ro-bind' "$SANDBOX_ARGS" && grep -qx -- /mwg-tools "$SANDBOX_ARGS" && robind=1
+  setenv=0; grep -qx -- DISABLE_TELEMETRY "$SANDBOX_ARGS" && grep -qx -- 1 "$SANDBOX_ARGS" && ! grep -qx -- DISABLE_TELEMETRY=1 "$SANDBOX_ARGS" && setenv=1
+  npx=0; grep -qi npx "$SANDBOX_ARGS" && npx=1
+  unshare=0; grep -qx -- --unshare-all "$SANDBOX_ARGS" && unshare=1
+  clearenv=0; grep -qx -- --clearenv "$SANDBOX_ARGS" && clearenv=1
+  printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$share" "$robind" "$setenv" "$npx" "$unshare" "$clearenv" "${#EGRESS_RUN[@]}" "$(tail -n 5 "$SANDBOX_ARGS" | tr '\n' ' ' | sed 's/ *$//')"
+  rm -rf "$d" )
+eq "mwg_sandbox: offline (no --share-net,EGRESS_RUN=()), ro-bind tools, --setenv DISABLE_TELEMETRY 1, no npx, unshare+clearenv" \
+   "0|1|1|0|1|1|0|-- /mwg-tools/node_modules/.bin/modern-web-guidance legacy-scan . --json" "$(mwgsandbox)"
+mwgmode() ( d=$(mktemp -d); MODE=;
+  sandbox_for() { MODE=${3:-agent}; SANDBOX=(bwrap); EGRESS_RUN=(); return 0; }; bwrap() { return 0; }
+  MWG_TOOLS=/mwg-tools; MWG_BIN=/bin/true
+  mwg_sandbox /tmp/fake-wt legacy-scan . --json >/dev/null 2>&1; printf '%s' "$MODE"; rm -rf "$d" )
+eq "mwg_sandbox: sandbox_for mode 'net' (no egress proxy)" "net" "$(mwgmode)"
+
+mwgreplay() ( d=$(mktemp -d); STATE="$d"; MWG_DISMISSED="$d/dismissed.json"; MWG_BIN=/bin/true; MWG_TOOLS="$d/tools"; mkdir -p "$MWG_TOOLS"
+  mwg_sandbox() { shift; case "${1:-}" in legacy-scan) cat "$F/mwg-legacy-scan.json";; retrieve) echo GUIDE;; esac; return 0; }
+  mwg_has_frontend_files() { return 0; }
+  local f1 f2 file1 rule1 guide1 rule2 count rest=0
+  f1=$(mwg_scan_next_finding my-web-app /tmp/fake-wt) || return 1
+  rule1=$(jq -r .ruleId <<<"$f1"); file1=$(jq -r .file <<<"$f1"); guide1=$(jq -r .guideId <<<"$f1")
+  mwg_dismiss_finding my-web-app "$file1" "$rule1" "$guide1" intentional-fallback || return 1
+  mwg_dismiss_finding my-web-app "$file1" "$rule1" "$guide1" duplicate-call || return 1
+  count=$(jq length "$MWG_DISMISSED")
+  f2=$(mwg_scan_next_finding my-web-app /tmp/fake-wt) || return 1
+  rule2=$(jq -r .ruleId <<<"$f2")
+  mwg_dismiss_finding my-web-app "$(jq -r .file <<<"$f2")" "$rule2" "$(jq -r .guideId <<<"$f2")" supports-guard || return 1
+  mwg_scan_next_finding my-web-app /tmp/fake-wt >/dev/null && rest=1
+  mwg_scan_next_finding other-web-app /tmp/fake-wt >/dev/null || return 1
+  printf '%s|%s|%s|%s|%s\n' "$rule1" "$count" "$rule2" "$rest" "$(jq length "$MWG_DISMISSED")"; rm -rf "$d" )
+eq "mwg: flatten nested guides/rules/findings, one finding, idempotent dismiss, per-repo, fallback" \
+   "ime-safe-enter-submit|1|vendor-scrollbar-pseudo|0|2" "$(mwgreplay)"
+mwgkeep() ( d=$(mktemp -d); STATE="$d"; MWG_DISMISSED="$d/dismissed.json"; MWG_BIN=/bin/true
+  mwg_sandbox() { shift; cat "$F/mwg-legacy-scan.json"; }; mwg_has_frontend_files() { return 0; }
+  mwg_scan_next_finding my-web-app /tmp/fake-wt; rm -rf "$d" )
+has "mwg: keepWhen rubric attached" "intentional fallback" "$(mwgkeep)"
+has "mwg: dropWhen rubric attached" "vendor code" "$(mwgkeep)"
+has "mwg: guideId attached from parent" "ime-safe-enter-submit" "$(mwgkeep)"
+has "mwg: ruleId attached from parent rule" '"ruleId":"ime-safe-enter-submit"' "$(mwgkeep)"
+has "mwg: retrieveCommand recorded (not executed; no npx)" "retrieve ime-safe-enter-submit" "$(mwgkeep)"
+has "mwg: file/line/message/lineContent preserved" '"file":"src/components/ChatInput.tsx","line":42' "$(mwgkeep)"
+mwgempty() ( d=$(mktemp -d); STATE="$d"; MWG_DISMISSED="$d/dismissed.json"; MWG_BIN=/bin/true
+  mwg_sandbox() { printf '{"totalFindings":0,"guides":[]}'; }; mwg_has_frontend_files() { return 0; }
+  mwg_scan_next_finding my-web-app /tmp/fake-wt; rc=$?; rm -rf "$d"; exit $rc )
+no "mwg: no nested findings -> rc1" mwgempty
+mwgretrieve() ( d=$(mktemp -d); MWG_BIN=/bin/true
+  mwg_sandbox() { shift; printf 'retrieve-called:%s' "$2"; }; mwg_retrieve_guide /tmp/fake-wt my-guide; rm -rf "$d" )
+eq "mwg_retrieve_guide: one retrieve <guide-id> inside sandbox" "retrieve-called:my-guide" "$(mwgretrieve)"
+( MWG_BIN=/bin/true; mwg_sandbox() { return 0; }; mwg_retrieve_guide /tmp/fake-wt "" ) && FAILS+=("mwg_retrieve_guide empty guide should rc1") || PASS=$((PASS+1))
+
+SCAN_BEFORE='{"totalFindings":1,"guides":[{"guideId":"g","rules":[{"ruleId":"r","findings":[{"file":"src/x.tsx","line":1,"message":"m","lineContent":"c"}]}]}]}'
+SCAN_AFTER='{"totalFindings":0,"guides":[]}'
+SCAN_OTHER='{"totalFindings":1,"guides":[{"guideId":"g","rules":[{"ruleId":"other","findings":[{"file":"src/x.tsx","line":9,"message":"m2","lineContent":"c"}]}]}]}'
+mwgverify() ( d=$(mktemp -d); SCAN_JSON=$1; TARGET_FILE=$2; RULE=$3; GUIDE=$4
+  MWG_BIN=/bin/true
+  mwg_sandbox() { shift; printf '%s' "$SCAN_JSON"; }
+  mwg_verify_fixed /tmp/fake-wt "$TARGET_FILE" "$RULE" "$GUIDE"; rc=$?
+  printf '%s' "$rc"; rm -rf "$d" )
+eq "mwg_verify_fixed: target finding gone -> rc0" "0" "$(mwgverify "$SCAN_AFTER" src/x.tsx r g)"
+eq "mwg_verify_fixed: target finding still present -> rc1" "1" "$(mwgverify "$SCAN_BEFORE" src/x.tsx r g)"
+eq "mwg_verify_fixed: same file other rule remains, target rule gone -> rc0" "0" "$(mwgverify "$SCAN_OTHER" src/x.tsx r g)"
+eq "mwg_verify_fixed: target rule differs -> not confirmed gone" "1" "$(mwgverify "$SCAN_OTHER" src/x.tsx other g)"
+eq "mwg_verify_fixed: no ruleId -> any finding in file counts" "1" "$(mwgverify "$SCAN_OTHER" src/x.tsx "" "")"
+eq "mwg_verify_fixed: ./path normalized -> rc0" "0" "$(mwgverify "$SCAN_AFTER" ./src/x.tsx r g)"
+mwgonly() ( d=$(mktemp -d); MWG_BIN=/bin/true
+  mwg_sandbox() { shift; printf '%s' "$2" > "$d/scanned"; printf '{"totalFindings":0,"guides":[]}'; }
+  mwg_verify_fixed /tmp/fake-wt only-this-file.tsx r g
+  printf '%s' "$(cat "$d/scanned")"; rm -rf "$d" )
+eq "mwg_verify_fixed: only modified file rescanned" "only-this-file.tsx" "$(mwgonly)"
+
+mwgdismiss() ( d=$(mktemp -d); STATE="$d"; MWG_DISMISSED="$d/mwg-dismissed.json"; MWG_BIN=/bin/true
+  mwg_dismiss_finding repo src/x.tsx r g why || return 1
+  mwg_dismiss_finding repo src/x.tsx r g why2 || return 1
+  n=$(jq length "$MWG_DISMISSED"); left=$(find "$d" -name '*.json.*' -type f | wc -l)
+  printf '%s|%s' "$n" "$left"; rm -rf "$d" )
+eq "mwg_dismiss_finding: idempotent + atomic (no temp leftovers)" "1|0" "$(mwgdismiss)"
+has "mwg: MWG_DISMISSED default \$STATE/mwg-dismissed.json" 'MWG_DISMISSED="${MWG_DISMISSED:-$STATE/mwg-dismissed.json}"' "$(cat "$SRC")"
+has "mwg: write_atomic for dismissed store" 'write_atomic "$MWG_DISMISSED"' "$(cat "$SRC")"
+
+mwgdoctor() ( d=$(mktemp -d); OK=; FAIL=;
+  d_ok() { OK+="$1\n"; }; d_fail() { FAIL+="$1\n"; }
+  MWG_BIN=/bin/true; MWG_TOOLS="$d/tools"; mwg_version=1.0.2; mkdir -p "$MWG_TOOLS"
+  mwg_sandbox() { shift; case "${1:-}" in --version) echo 1.0.2;; legacy-scan) printf '{"totalFindings":0,"guides":[]}';; esac; return 0; }
+  doctor_check_mwg
+  printf 'OK=%sFAIL=%s' "$OK" "$FAIL"; rm -rf "$d" )
+has "doctor_check_mwg: Node 22+ ok" "Node.js v" "$(mwgdoctor)"
+has "doctor_check_mwg: pinned binary ok" "pinned /bin/true" "$(mwgdoctor)"
+has "doctor_check_mwg: pinned version ok" "modern-web-guidance@1.0.2" "$(mwgdoctor)"
+has "doctor_check_mwg: offline sandboxed scan shape ok" "runs offline inside bubblewrap" "$(mwgdoctor)"
+( mwgdoctor ) | grep -q 'FAIL=.' && FAILS+=("doctor_check_mwg happy path should not d_fail") || PASS=$((PASS+1))
+mwgdoctorfail() ( d=$(mktemp -d); FAIL=; d_ok() { :; }; d_fail() { FAIL+="$1\n"; }
+  MWG_BIN=/nonexistent; mwg_version=1.0.2; doctor_check_mwg; printf '%s' "$FAIL"; rm -rf "$d" )
+has "doctor_check_mwg: missing pinned binary -> d_fail" "missing or not executable" "$(mwgdoctorfail)"
+mwgnodeold() ( d=$(mktemp -d); FAIL=; d_ok() { :; }; d_fail() { FAIL+="$1\n"; }
+  node() { case "$1" in -p) echo 21;; esac; }; MWG_BIN=/bin/true; mwg_version=1.0.2; doctor_check_mwg; printf '%s' "$FAIL"; rm -rf "$d" )
+has "doctor_check_mwg: Node <22 -> d_fail" "requires >= 22" "$(mwgnodeold)"
+has "doctor wires doctor_check_mwg" "doctor_check_mwg" "$(sed -n '/^doctor() {/,/^}/p' "$SRC")"
+has "mwg-dismiss CLI wired" "mwg-dismiss) shift; mwg_dismiss_cli" "$(cat "$SRC")"
+has "mwg_sandbox uses --setenv DISABLE_TELEMETRY 1 (two args)" '--setenv DISABLE_TELEMETRY 1' "$(sed -n '/^mwg_sandbox() {/,/^}/p' "$SRC")"
+no "mwg_sandbox no broken --setenv DISABLE_TELEMETRY=1" bash -c 'grep -q DISABLE_TELEMETRY=1 <<<"$(sed -n "/^mwg_sandbox() {/,/^}/p" "$1")"' _ "$SRC"
+has "mwg_sandbox read-only pinned tools" '--ro-bind "$MWG_TOOLS" "$MWG_TOOLS"' "$(sed -n '/^mwg_sandbox() {/,/^}/p' "$SRC")"
+has "mwg offline: --share-net removed" '[[ $x == --share-net ]] || filtered' "$(sed -n '/^mwg_sandbox() {/,/^}/p' "$SRC")"
+has "mwg offline: EGRESS_RUN=()" 'EGRESS_RUN=()' "$(sed -n '/^mwg_sandbox() {/,/^}/p' "$SRC")"
+no "mwg no npx execution" bash -c 'grep -nE "^[^#]*npx" <<<"$(sed -n "/modern-web-guidance (MWG)/,/^main/p" "$1" | grep -v retrieveCommand)"' _ "$SRC"
+has "mwg pinned version mwg_version=1.0.2" 'mwg_version=1.0.2' "$(cat "$SRC")"
+has "mwg pinned binary MWG_BIN" 'MWG_BIN="${MWG_BIN:-$MWG_TOOLS/node_modules/.bin/modern-web-guidance}"' "$(cat "$SRC")"
+has "mwg read-only MWG_TOOLS" 'MWG_TOOLS="${MWG_TOOLS:-$HOME/.local/share/pr-autopilot-tools}"' "$(cat "$SRC")"
+has "secret_in intact" 'known_secrets' "$(sed -n '/^secret_in() {/,/^}/p' "$SRC")"
+has "PROTECTED_PATHS intact" 'PROTECTED_PATHS' "$(cat "$T/../config.sh")"
+
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
 (( ${#FAILS[@]} == 0 ))

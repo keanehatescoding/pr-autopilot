@@ -1,0 +1,44 @@
+{
+  "targets": ["."],
+  "totalFindings": 2,
+  "activeRuleCount": 35,
+  "activeGuideCount": 33,
+  "scannedFileCount": 10,
+  "guides": [
+    {
+      "guideId": "ime-safe-enter-submit",
+      "retrieveCommand": "npx modern-web-guidance retrieve ime-safe-enter-submit",
+      "count": 1,
+      "rules": [
+        {
+          "ruleId": "ime-safe-enter-submit",
+          "summary": "Unprotected Enter keydown listener may submit mid-IME composition.",
+          "count": 1,
+          "verifierRubric": {
+            "keepWhen": ["only when not composing"],
+            "dropWhen": ["intentional fallback", "@supports", "vendor code"]
+          },
+          "findings": [
+            { "file": "src/components/ChatInput.tsx", "line": 42, "message": "Unprotected Enter keydown listener may submit mid-IME composition.", "lineContent": "onKeyDown={handleEnter}" }
+          ]
+        }
+      ]
+    },
+    {
+      "guideId": "custom-scrollbars",
+      "retrieveCommand": "npx modern-web-guidance retrieve custom-scrollbars",
+      "count": 1,
+      "rules": [
+        {
+          "ruleId": "vendor-scrollbar-pseudo",
+          "summary": "Vendor ::-webkit-scrollbar pseudo-elements used without standard scrollbar properties.",
+          "count": 1,
+          "verifierRubric": { "keepWhen": [], "dropWhen": ["supports-guard"] },
+          "findings": [
+            { "file": "src/styles/global.css", "line": 18, "message": "Vendor ::-webkit-scrollbar pseudo-elements used without standard scrollbar properties.", "lineContent": "::-webkit-scrollbar { }" }
+          ]
+        }
+      ]
+    }
+  ]
+}

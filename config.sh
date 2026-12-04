@@ -78,6 +78,11 @@ DEPS_HOSTS=(
   '^objects\.githubusercontent\.com$'
   '^codeload\.github\.com$'
 )
+# agy runs on a Google account whose quota you may also use yourself, and nothing paces it the way the
+# Claude budget above does. At most this many agy runs start per day, all agy:* models together; a run
+# counts once, however often its session is resumed. Trials and selftest count too, and automatic
+# (idle-tick) trials only use the first half. 0 = no agy runs. See: ./autopilot.sh status
+AGY_DAILY_MAX=6
 MAX_DISCOVERIES_PER_DAY=6   # new-work scans per day (any agent), so free runs can't flood repos with issues
 
 # Extra shell commands for free agents only. Safe because they run in a bubblewrap
