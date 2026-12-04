@@ -18,6 +18,14 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export GIT_CEILING_DIRECTORIES="$HERE"
 # shellcheck source=config.sh
 source "$HERE/config.sh"
+
+# Agent CLI auto-update lockdown. Keep agent versions in agent-versions.env; reviewed bumps only.
+# These are exported for host-side calls and explicitly passed through bubblewrap --clearenv below.
+export DISABLE_AUTOUPDATER=1
+export DISABLE_UPDATES=1
+export OPENCODE_DISABLE_AUTOUPDATE=1
+export NO_UPDATE_NOTIFIER=1
+
 STATE="$HERE/state"; LOGS="$HERE/logs"; REPOS="$HERE/repos"
 mkdir -p "$STATE"/{rounds,crreq,scanned,labels,freefail,agentcool,notified,deps,updated,blocked,reopened,bodyfix,mergefail,cifix} "$LOGS" "$REPOS"
 DRY_RUN="${DRY_RUN:-0}"
@@ -508,6 +516,8 @@ sandbox_for() { # <dir> [claude] [mode]: mode "" = an agent (the agent proxy); d
   mkdir -p "$home" "$cache" "$cfg" "$data"
   EGRESS_RUN=()
   SANDBOX=(bwrap --die-with-parent --new-session --unshare-all --clearenv
+    --setenv DISABLE_AUTOUPDATER 1 --setenv DISABLE_UPDATES 1
+    --setenv OPENCODE_DISABLE_AUTOUPDATE 1 --setenv NO_UPDATE_NOTIFIER 1
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/bin /sbin --symlink usr/lib /lib --symlink usr/lib /lib64
     --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run --tmpfs /var --tmpfs /home --tmpfs /root)
   if [[ $mode == net ]]; then SANDBOX+=(--share-net)
@@ -2988,6 +2998,60 @@ status_pr_lines() {
       then "  fix waiting \((($now - $x.t)/3600)|floor)h for an agent" + (if $max > 0 then " (yours at \($max)h)" else "" end) else "" end)' <<<"$1"
 }
 
+# doctor: pinned agent CLIs. Pacman package version drift is WARN; a CLI that cannot execute is FAIL.
+# agent-versions.env lines: PIN_KILO="kilo-bin 7.8.40-1" etc. Read-only; no update commands are run.
+doctor_check_agents() {
+  local agent_versions="${AGENT_VERSIONS_FILE:-$HERE/agent-versions.env}"
+  local PIN_KILO= PIN_OPENCODE= PIN_AGY= PIN_CLAUDE= PIN_VIBE=
+  local cmd pin_var pin want_pkg want_ver got got_pkg got_ver pkg
+  if [[ ! -r $agent_versions ]]; then
+    d_warn "agents: $agent_versions missing or unreadable; cannot check pacman pins"
+  else
+    source "$agent_versions" || d_warn "agents: could not read $agent_versions"
+  fi
+
+  local -a agents=(
+    "kilo PIN_KILO"
+    "opencode PIN_OPENCODE"
+    "agy PIN_AGY"
+    "claude PIN_CLAUDE"
+    "vibe PIN_VIBE"
+  )
+
+  for pkg in "${agents[@]}"; do
+    read -r cmd pin_var <<<"$pkg"
+    pin=; want_pkg=; want_ver=; got=; got_pkg=; got_ver=
+    if [[ -v $pin_var ]]; then pin="${!pin_var}"; fi
+    if [[ -n $pin ]]; then read -r want_pkg want_ver <<<"$pin"; fi
+
+    if [[ -z $pin ]]; then
+      d_warn "agents: $cmd: no pin in $agent_versions"
+    elif [[ -z $want_pkg || -z $want_ver ]]; then
+      d_warn "agents: $cmd: malformed pin '$pin' in $agent_versions"
+    elif ! command -v pacman >/dev/null 2>&1; then
+      d_warn "agents: pacman not found; cannot verify $cmd package $want_pkg"
+    else
+      got=$(pacman -Q "$want_pkg" 2>/dev/null) || got=
+      if [[ -n $got ]]; then read -r got_pkg got_ver <<<"$got"; fi
+      if [[ -z $got_pkg || -z $got_ver ]]; then
+        d_warn "agents: $cmd: pacman package $want_pkg not found or not queryable"
+      elif [[ $got_pkg == "$want_pkg" && $got_ver == "$want_ver" ]]; then
+        d_ok "agents: $cmd pinned $want_pkg $want_ver"
+      else
+        d_warn "agents: $cmd version drift: installed '$got_pkg $got_ver', pinned '$want_pkg $want_ver'"
+      fi
+    fi
+
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      d_fail "agents: $cmd not found in PATH"
+    elif ! timeout 5 "$cmd" --version >/dev/null 2>&1; then
+      d_fail "agents: $cmd --version failed (broken install or shared library)"
+    else
+      d_ok "agents: $cmd runs"
+    fi
+  done
+}
+
 # doctor: is everything the bot depends on in place? Read-only and free (one GitHub call, no agent,
 # no Claude). Exit 1 when a check FAILs; WARNs are things that work but deserve a look.
 doctor() {
@@ -3057,6 +3121,7 @@ doctor() {
     behind)  d_warn "the public copy is behind the code here (./publish.sh)" ;;
     never)   d_warn "the code has never been published to the public remote (./publish.sh)" ;;
   esac
+  doctor_check_agents
   doctor_check_mwg
   echo; if (( bad )); then echo "Not healthy: fix the FAIL lines above."; else echo "Healthy (WARN lines are worth a look)."; fi
   return $bad

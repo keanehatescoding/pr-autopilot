@@ -990,6 +990,64 @@ eq "mwg_dismiss_finding: idempotent + atomic (no temp leftovers)" "1|0" "$(mwgdi
 has "mwg: MWG_DISMISSED default \$STATE/mwg-dismissed.json" 'MWG_DISMISSED="${MWG_DISMISSED:-$STATE/mwg-dismissed.json}"' "$(cat "$SRC")"
 has "mwg: write_atomic for dismissed store" 'write_atomic "$MWG_DISMISSED"' "$(cat "$SRC")"
 
+agentdoctor() ( d=$(mktemp -d); OK=; WARN=; FAIL=
+  d_ok() { OK+="$1\n"; }; d_warn() { WARN+="$1\n"; }; d_fail() { FAIL+="$1\n"; }
+  AGENT_VERSIONS_FILE=$d/agent-versions.env
+  KILO_VER=${KILO_VER-7.8.40-1}; KILO_RC=${KILO_RC-0}
+  printf '%s\n' \
+    'PIN_KILO="kilo-bin 7.8.40-1"' \
+    'PIN_OPENCODE="opencode 2.4.4-1.1"' \
+    'PIN_AGY="antigravity-cli 1.5.22-1"' \
+    'PIN_CLAUDE="claude-code 2.1.335-1"' \
+    'PIN_VIBE="mistral-vibe-bin 3.2.0-1"' > "$AGENT_VERSIONS_FILE"
+  pacman() {
+    local pkg=$2 ver
+    case "$pkg" in
+      kilo-bin) ver=$KILO_VER;;
+      opencode) ver=2.4.4-1.1;;
+      antigravity-cli) ver=1.5.22-1;;
+      claude-code) ver=2.1.335-1;;
+      mistral-vibe-bin) ver=3.2.0-1;;
+      *) ver=0.0.0-1;;
+    esac
+    printf '%s %s\n' "$pkg" "$ver"
+  }
+  timeout() { shift; "$@"; }
+  kilo() { return "$KILO_RC"; }
+  opencode() { return 0; }
+  agy() { return 0; }
+  claude() { return 0; }
+  vibe() { return 0; }
+  doctor_check_agents
+  printf 'OK=%s;WARN=%s;FAIL=%s;' "$OK" "$WARN" "$FAIL"; rm -rf "$d" )
+
+out=$(agentdoctor)
+has "doctor_check_agents: pinned match" "kilo pinned kilo-bin 7.8.40-1" "$out"
+has "doctor_check_agents: pinned match no WARN" ";WARN=;" "$out"
+has "doctor_check_agents: pinned match no FAIL" ";FAIL=;" "$out"
+has "doctor_check_agents: liveness timeout 5 cmd --version" 'timeout 5 "$cmd" --version' "$(sed -n '/^doctor_check_agents() {/,/^}/p' "$SRC")"
+has "doctor_check_agents: uses pacman -Q" 'pacman -Q "$want_pkg"' "$(sed -n '/^doctor_check_agents() {/,/^}/p' "$SRC")"
+
+out=$(KILO_VER=9.9.9-1 agentdoctor)
+has "doctor_check_agents: version drift WARN" "version drift" "$out"
+has "doctor_check_agents: drift shows installed vs pinned" "installed 'kilo-bin 9.9.9-1', pinned 'kilo-bin 7.8.40-1'" "$out"
+has "doctor_check_agents: drift no FAIL" ";FAIL=;" "$out"
+
+out=$(KILO_RC=127 agentdoctor)
+has "doctor_check_agents: broken binary FAIL" "kilo --version failed" "$out"
+has "doctor_check_agents: broken binary d_fail" "FAIL=" "$out"
+
+has "doctor wires doctor_check_agents" "doctor_check_agents" "$(sed -n '/^doctor() {/,/^}/p' "$SRC")"
+has "agent auto-update DISABLE_AUTOUPDATER" 'export DISABLE_AUTOUPDATER=1' "$(cat "$SRC")"
+has "agent auto-update DISABLE_UPDATES" 'export DISABLE_UPDATES=1' "$(cat "$SRC")"
+has "agent auto-update OPENCODE_DISABLE_AUTOUPDATE" 'export OPENCODE_DISABLE_AUTOUPDATE=1' "$(cat "$SRC")"
+has "agent auto-update NO_UPDATE_NOTIFIER" 'export NO_UPDATE_NOTIFIER=1' "$(cat "$SRC")"
+has "sandbox_for passes DISABLE_AUTOUPDATER through bwrap --clearenv" '--setenv DISABLE_AUTOUPDATER 1' "$(sed -n '/^sandbox_for() {/,/^}/p' "$SRC")"
+has "sandbox_for passes DISABLE_UPDATES through bwrap --clearenv" '--setenv DISABLE_UPDATES 1' "$(sed -n '/^sandbox_for() {/,/^}/p' "$SRC")"
+has "sandbox_for passes OPENCODE_DISABLE_AUTOUPDATE through bwrap --clearenv" '--setenv OPENCODE_DISABLE_AUTOUPDATE 1' "$(sed -n '/^sandbox_for() {/,/^}/p' "$SRC")"
+has "sandbox_for passes NO_UPDATE_NOTIFIER through bwrap --clearenv" '--setenv NO_UPDATE_NOTIFIER 1' "$(sed -n '/^sandbox_for() {/,/^}/p' "$SRC")"
+no "sandbox_for no broken --setenv KEY=VALUE" bash -c 'grep -qE -- "--setenv (DISABLE_AUTOUPDATER|DISABLE_UPDATES|OPENCODE_DISABLE_AUTOUPDATE|NO_UPDATE_NOTIFIER)=1" <<<"$(sed -n "/^sandbox_for() {/,/^}/p" "$1")"' _ "$SRC"
+
 mwgdoctor() ( d=$(mktemp -d); OK=; FAIL=;
   d_ok() { OK+="$1\n"; }; d_fail() { FAIL+="$1\n"; }
   MWG_BIN=/bin/true; MWG_TOOLS="$d/tools"; mwg_version=1.0.2; mkdir -p "$MWG_TOOLS"
