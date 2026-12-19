@@ -49,28 +49,36 @@ FIX_MORE_WITHIN=15          # a tick done within this many minutes takes another
 FREE_COOLDOWN_MIN=60        # an agent that errors out (rate limit, outage, bad output) is skipped this long
 DEPS_TIMEOUT="10m"          # dependency install (npm ci / uv sync ...) before an agent runs, inside the sandbox
 
-# Hosts an agent (and the tests it runs) may reach over the network. Agents have no network of
-# their own: every connection goes through a host proxy that only lets these names through (CONNECT
-# on port 443; see egress_up in autopilot.sh). Anchored regexes, one per host. Found with
-# capture-dns.sh: the model APIs, the free agents' providers, and GitHub (for git over https).
+# Hosts each agent (and the tests it runs) may reach over the network. Agents have no network of
+# their own: every connection goes through that agent's host proxy, which only lets these names
+# through (CONNECT on port 443; one proxy, filter file and unix socket per agent, see
+# agent_proxy_start in autopilot.sh). Anchored regexes, one per host. GitHub is deliberately
+# absent: agents can't push or fetch, the bot does its own git/gh work outside the sandbox.
 # Every entry MUST start with ^ and end with $: tinyproxy matches unanchored substrings, so a bare
 # api.anthropic.com would also allow api.anthropic.com.attacker.tld. config_errors() enforces this.
-AGENT_HOSTS=(
-  '^api\.anthropic\.com$'
+AGENT_HOSTS_OPENCODE=(
   '^opencode\.ai$'
   '^models\.opencode\.ai$'
   '^models\.dev$'
+)
+AGENT_HOSTS_KILO=(
   '^api\.kilo\.ai$'
   '^ai-gateway\.kilo\.ai$'
+  '^models\.dev$'
+)
+AGENT_HOSTS_AGY=(
   '^daily-cloudcode-pa\.googleapis\.com$'   # agy (Google's Antigravity CLI): its model API; found by tracing agy models
-  '^www\.googleapis\.com$'                      # agy: account eligibility userinfo check at startup; blocked as "Filtered" in the egress log on 1.6.0
-  '^oauth2\.googleapis\.com$'                   # agy: OAuth token refresh (/token in the 1.6.0 binary); needed once the access token ages out
-  '^api\.mistral\.ai$'                      # vibe (Mistral's CLI): its model API; found by tracing vibe, tested through the proxy
-  '^github\.com$'
-  '^api\.github\.com$'
+  '^www\.googleapis\.com$'                  # agy: account eligibility userinfo check at startup
+  '^oauth2\.googleapis\.com$'               # agy: OAuth token refresh; needed once the access token ages out
+)
+AGENT_HOSTS_VIBE=(
+  '^api\.mistral\.ai$'                      # vibe (Mistral's CLI): its model API
+)
+AGENT_HOSTS_CLAUDE=(
+  '^api\.anthropic\.com$'
 )
 # Hosts a dependency install (npm ci, uv sync, ...) may reach: the package registries and GitHub (git
-# dependencies). Kept apart from AGENT_HOSTS so an install never gets a model API or an agent's route.
+# dependencies). Kept apart from the agents' lists so an install never gets a model API or an agent's route.
 DEPS_HOSTS=(
   '^registry\.npmjs\.org$'
   '^registry\.yarnpkg\.com$'

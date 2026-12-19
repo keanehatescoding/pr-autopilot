@@ -17,6 +17,7 @@ bash -n "$SRC" || { echo "FAIL: syntax error in $SRC"; exit 1; }
 [[ $(tail -1 "$SRC") == 'main "$@"; exit $?' ]] || { echo "FAIL: $SRC does not end in the main call"; exit 1; }
 mkdir -p "$W"; [[ -d $W/state ]] && find "$W/state" -mindepth 1 -delete
 [[ -d $W/logs ]] && find "$W/logs" -mindepth 1 -delete   # the digest test leaves a day log that broke a second run that day
+rm -rf "$W/templates"; cp -a "$T/../templates" "$W/templates"   # the Claude config seed, as the real tree has it
 sed '$d' "$SRC" > "$W/lib.sh"; cp "$T/../config.sh" "$W/config.sh"
 # shellcheck source=/dev/null
 source "$W/lib.sh"
@@ -753,7 +754,8 @@ if declare -F sandbox_for >/dev/null; then
                repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
                HOME=$repo/home; mkdir -p "$HOME/.local/share/opencode" "$HOME/.local/share/kilo"
                printf x > "$HOME/.local/share/opencode/auth.json"; printf x > "$HOME/.local/share/kilo/auth.json"
-               egress_up() { return "$up"; }; egress_deps_up() { return "$up"; }   # the real ones start host daemons; the sandbox argv is what's tested
+               egress_start() { local dir=$1; [[ $up == 0 ]] || return 1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }   # the real one starts host daemons
+               egress_deps_up() { return "$up"; }
                if ! sandbox_for "$repo" "$ag" "$mode"; then echo "sandbox_for failed"; rm -rf "$repo"; return 0; fi
                envval() { printf '%s\n' "${SANDBOX[@]}" | awk -v k="$1" '$0=="--setenv"{getline kk; if(kk==k){getline; print; exit}}'; }
                case $4 in
@@ -766,11 +768,15 @@ if declare -F sandbox_for >/dev/null; then
                  dirs) printf '%s\n' "${SANDBOX[@]}" | grep -xE -- "$AGENT_ROOT/$ag/(home|data|cache)" | sort -u | wc -l ;;
                  others) printf '%s\n' "${SANDBOX[@]}" | grep -E -- "^$AGENT_ROOT/" | grep -vE -- "^$AGENT_ROOT/$ag/" | wc -l ;;
                  legacy) printf '%s\n' "${SANDBOX[@]}" | grep -cE -- "^$STATE/(agent-home|agent-data|agent-cache)" ;;
-                 claudeconfig) printf '%s\n' "${SANDBOX[@]}" | grep -cxF -- "$STATE/claude-config" ;;
+                 oldcfg) printf '%s\n' "${SANDBOX[@]}" | grep -cxF -- "$STATE/claude-config" ;;
+                 sock) local x out=(); for x in "${SANDBOX[@]}"; do [[ $x == */proxy.sock ]] && out+=("$x"); done
+                       printf '%s\n' "${out[@]}" | sed "s#^$STATE/##" | sort -u ;;
+                 cfgenv) envval CLAUDE_CONFIG_DIR ;;
+                 cfgbind) printf '%s\n' "${SANDBOX[@]}" | awk -v want="$CLAUDE_CFG_DIR" '$0=="--bind"{getline; getline; if($0==want) f=1} END{print (f?"yes":"no")}' ;;
                  homeenv|dataenv|cacheenv)
                    case ${4%env} in home) k=HOME ;; data) k=XDG_DATA_HOME ;; cache) k=XDG_CACHE_HOME ;; esac
                    v=$(envval "$k"); p=$AGENT_ROOT/$ag/${4%env}; [[ $v == "$p" ]] && echo ok || echo "$v" ;;
-               esac; rm -rf "$repo" )
+               esac; cleanup_claude_cfg; rm -rf "$repo" )
   eq "egress: an agent sandbox has no network (no --share-net)" "0" "$(sb_check 0 opencode "" share)"
   eq "egress: an agent sandbox sets the proxy"                  "1" "$(sb_check 0 opencode "" proxy)"
   eq "egress: an agent command starts the bridge first"         "1" "$(sb_check 0 opencode "" shim)"
@@ -795,13 +801,50 @@ if declare -F sandbox_for >/dev/null; then
   eq "agents: opencode gets only its own auth.json" "opencode" "$(sb_check 0 opencode "" authowner)"
   eq "agents: kilo gets only its own auth.json"     "kilo"     "$(sb_check 0 kilo "" authowner)"
   for a in agy vibe claude; do eq "agents: $a gets no auth.json" "0" "$(sb_check 0 "$a" "" authjson)"; done
-  eq "agents: claude gets the bot's claude-config" "3" "$(sb_check 0 claude "" claudeconfig)"
-  eq "agents: opencode gets no claude-config"      "0" "$(sb_check 0 opencode "" claudeconfig)"
+  eq "agents: claude's config dir is a per-run copy" "$CLAUDE_CFG_DIR" "$(sb_check 0 claude "" cfgenv)"
+  eq "agents: claude's config is bound into the sandbox" "yes" "$(sb_check 0 claude "" cfgbind)"
+  eq "agents: the old shared claude-config is never bound" "0" "$(sb_check 0 claude "" oldcfg)"
+  eq "agents: opencode gets no claude-config"      "no" "$(sb_check 0 opencode "" cfgbind)"
+  # itemE: a different repo starts with a clean home and cache; logins and managed config stay
+  repo_switch() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    a=$st/a; b=$st/b; mkdir -p "$a" "$b"; git -C "$a" init -q; git -C "$b" init -q
+    sandbox_for "$a" vibe >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+    mkdir -p "$AHOME/.vibe" "$AGENT_ROOT/vibe/data/keyrings"
+    echo KEY > "$AHOME/.vibe/.env"; echo POLICY > "$AHOME/.vibe/config.toml"
+    echo A > "$AHOME/note"; echo A > "$ACACHE/note"; echo LOGIN > "$AGENT_ROOT/vibe/data/keyrings/login"
+    sandbox_for "$a" vibe >/dev/null
+    same=$(cat "$AHOME/note" "$ACACHE/note" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+    sandbox_for "$b" vibe >/dev/null
+    printf 'same=%s other=%s env=%s cfg=%s login=%s\n' "$same" \
+      "$([[ -e $AHOME/note || -e $ACACHE/note ]] && echo kept || echo gone)" \
+      "$(cat "$AHOME/.vibe/.env" 2>/dev/null)" "$(cat "$AHOME/.vibe/config.toml" 2>/dev/null)" \
+      "$(cat "$AGENT_ROOT/vibe/data/keyrings/login" 2>/dev/null)"
+    rm -rf "$st" )
+  eq "agents: a repo switch wipes home/cache but keeps vibe's key, config and agy's login" \
+     "same=A A other=gone env=KEY cfg=POLICY login=LOGIN" "$(repo_switch)"
   has "agents: an empty agent name fails closed"   "sandbox_for failed" "$(sb_check 0 "" "" share)"
   has "agents: an unknown agent name fails closed" "sandbox_for failed" "$(sb_check 0 bogus "" share)"
-  has "egress: the allowlist names the model API" 'api\.anthropic\.com' "$(printf '%s\n' "${AGENT_HOSTS[@]}")"
+  has "egress: claude's allowlist names its model API" 'api\.anthropic\.com' "$(printf '%s\n' "${AGENT_HOSTS_CLAUDE[@]}")"
   eq  "deps: the registry allowlist has no model API"           "0" "$(printf '%s\n' "${DEPS_HOSTS[@]}" | grep -c anthropic)"
   has "deps: the registry allowlist names PyPI and npm" 'pypi\.org' "$(printf '%s\n' "${DEPS_HOSTS[@]}")"
+  # itemA: one proxy, filter file and unix socket per agent, each with only its own hosts
+  filter_for() ( st=$(mktemp -d); local -a h; mapfile -t h < <(agent_hosts "$1"); egress_filter "$st/f" "${h[@]}"; cat "$st/f/allow.new"; rm -rf "$st" )
+  eq "egress: opencode's filter is exactly its list" "$(printf '%s\n' "${AGENT_HOSTS_OPENCODE[@]}")" "$(filter_for opencode)"
+  eq "egress: kilo's filter is exactly its list"     "$(printf '%s\n' "${AGENT_HOSTS_KILO[@]}")"     "$(filter_for kilo)"
+  eq "egress: claude's filter is exactly its list"   "$(printf '%s\n' "${AGENT_HOSTS_CLAUDE[@]}")"   "$(filter_for claude)"
+  eq "egress: an empty allowlist writes an empty filter (deny all)" "0" "$(st=$(mktemp -d); egress_filter "$st/f"; wc -c < "$st/f/allow.new"; rm -rf "$st")"
+  host_ok() ( local pat; pat=$(agent_hosts "$2" | paste -sd'|'); [[ -n $pat ]] && printf '%s\n' "$1" | grep -qE -- "$pat" )
+  eq "egress: kilo's filter refuses opencode's API" "no" "$(host_ok models.opencode.ai kilo && echo yes || echo no)"
+  eq "egress: a raw IP is refused"                  "no" "$(host_ok 1.2.3.4 opencode && echo yes || echo no)"
+  eq "egress: GitHub is refused"                    "no" "$(host_ok github.com opencode && echo yes || echo no)"
+  eq "egress: api.github.com is refused"            "no" "$(host_ok api.github.com claude && echo yes || echo no)"
+  eq "egress: a registry is refused"                "no" "$(host_ok registry.npmjs.org opencode && echo yes || echo no)"
+  eq "egress: no agent is allowed GitHub" "0" "$(printf '%s\n' "${AGENT_HOSTS_OPENCODE[@]}" "${AGENT_HOSTS_KILO[@]}" "${AGENT_HOSTS_AGY[@]}" "${AGENT_HOSTS_VIBE[@]}" "${AGENT_HOSTS_CLAUDE[@]}" | grep -c github)"
+  eq "egress: claude's sandbox mounts only claude's socket"       "egress/claude/proxy.sock"   "$(sb_check 0 claude "" sock)"
+  eq "egress: opencode's sandbox mounts only opencode's socket"   "egress/opencode/proxy.sock" "$(sb_check 0 opencode "" sock)"
+  eq "egress: a dependency install mounts only the deps socket"   "egress-deps/proxy.sock"     "$(sb_check 0 none deps sock)"
+  eq "egress: grading gets a deny-all proxy, not an agent's"      "egress/none/proxy.sock"     "$(sb_check 0 none "" sock)"
   # usage probe: without the bot's token it prints nothing and starts no claude
   eq "usage: no bot token, no probe" "" "$(probe_usage_notoken() ( STATE=$(mktemp -d); LOG=$STATE/log; CLAUDE_TOKEN_FILE=$STATE/none; probe_usage 2>/dev/null; rm -rf "$STATE" ); probe_usage_notoken)"
 else FAILS+=("fix63: sandbox_for missing"); fi
@@ -820,7 +863,7 @@ if declare -F sandbox_for >/dev/null; then
                 echo T=1 > "$repo/tracked.env"; echo K > "$repo/tracked.pem"
                 git -C "$repo" add tracked.env tracked.pem; git -C "$repo" commit -qm init
                 mkdir -p "$repo/node_modules/pkg"; echo x > "$repo/node_modules/pkg/.env"
-                egress_up() { return 0; }
+                egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
                 sandbox_for "$repo" "$1" || { rm -rf "$repo"; return 0; }
                 if [[ $2 == count ]]; then printf '%s\n' "${SANDBOX[@]}" | grep -c -- '^/dev/null$'
                 else printf '%s\n' "${SANDBOX[@]}" | awk 'p{print; p=0} /^\/dev\/null$/{p=1}' | sed "s#^$repo/##"; fi
@@ -839,7 +882,7 @@ if declare -F sandbox_for >/dev/null; then
   eq "env: Claude's sandbox adds no masks"     "0" "$(env_masks claude count)"
   # bwrap mount points: only existing files are masked, and cleanup leaves nothing behind
   env_placeholders() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents
-                mkdir -p "$STATE"; printf SECRET > "$repo/.npmrc"; egress_up() { return 0; }
+                mkdir -p "$STATE"; printf SECRET > "$repo/.npmrc"; egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
                 sandbox_for "$repo" opencode >/dev/null || exit
                 n=${#SANDBOX_PLACEHOLDERS[@]}; cleanup_sandbox_placeholders
                 echo "$n $([[ -e $repo/.npmrc ]] && stat -c %s "$repo/.npmrc" || echo gone)"
@@ -853,11 +896,107 @@ if declare -F sandbox_for >/dev/null; then
   eq "env: a 0-byte placeholder is not committed" "real.txt" "$(commit_placeholder)"
   # accepted limit: the mask list is built before the run, so a file the agent creates is visible to it
   late_mask() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents
-                mkdir -p "$STATE"; egress_up() { return 0; }
+                mkdir -p "$STATE"; egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
                 sandbox_for "$repo" opencode >/dev/null || exit
                 : > "$repo/late.pem"; printf '%s\n' "${SANDBOX[@]}" | grep -c 'late\.pem'; rm -rf "$repo" )
   eq "env: a file created during a run is not masked (accepted limit)" "0" "$(late_mask)"
 else FAILS+=("fix65: sandbox_for missing"); fi
+# ---- itemB: Claude's config is a throwaway per-run copy of a read-only template -----------------
+if declare -F sandbox_for >/dev/null; then
+  # two runs in a row: the second starts clean, the first copy is gone, the template is untouched
+  cfg_runs() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
+    HOME=$repo/home; mkdir -p "$HOME"; CLAUDE_CFG_TMPFS=$repo/shm; mkdir -p "$CLAUDE_CFG_TMPFS"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    CLAUDE_CFG_TEMPLATE=$repo/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+    sandbox_for "$repo" claude >/dev/null || { echo failed; rm -rf "$repo"; return 0; }
+    first=$CLAUDE_CFG
+    echo poison > "$first/poisoned"; mkdir -p "$first/projects/x"; echo transcript > "$first/projects/x/t.jsonl"
+    t1=$(sha256sum "$CLAUDE_CFG_TEMPLATE/.claude.json" | cut -d' ' -f1)
+    sandbox_for "$repo" claude >/dev/null
+    second=$CLAUDE_CFG
+    t2=$(sha256sum "$CLAUDE_CFG_TEMPLATE/.claude.json" | cut -d' ' -f1)
+    before=$(ls -A "$CLAUDE_CFG_TMPFS" | wc -l)
+    fresh=$([[ $first != $second ]] && echo fresh || echo same)
+    firstgone=$([[ -e $first ]] && echo kept || echo gone)
+    poisoned=$([[ -e $second/poisoned ]] && echo visible || echo hidden)
+    transcript=$([[ -e $second/projects/x/t.jsonl ]] && echo visible || echo hidden)
+    seeded=$([[ -e $second/.claude.json ]] && echo seeded || echo missing)
+    hashes=$([[ $t1 == $t2 ]] && echo unchanged || echo changed)
+    cleanup_claude_cfg
+    after=$(ls -A "$CLAUDE_CFG_TMPFS" | wc -l)
+    printf '%s %s %s %s %s %s %s %s\n' "$fresh" "$firstgone" "$poisoned" "$transcript" "$seeded" "$hashes" "$before" "$after"
+    rm -rf "$repo" )
+  eq "cfg: every run gets a fresh copy, the old one is wiped, the template is never written" \
+     "fresh gone hidden hidden seeded unchanged 1 0" "$(cfg_runs)"
+  # headroom: a long run writes transcripts and logs there; a few hundred MB must fit
+  cfg_headroom() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
+    HOME=$repo/home; mkdir -p "$HOME"; egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    CLAUDE_CFG_TEMPLATE=$repo/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+    base=$(claude_cfg_base) || { echo "no-base no-base"; rm -rf "$repo"; return 0; }
+    avail=$(df -Pk "$base" | awk 'NR==2{print $4}'); want=$(( 256 * 1024 ))
+    (( want * 2 > avail )) && want=$(( avail / 4 ))
+    sandbox_for "$repo" claude >/dev/null || { echo "failed failed"; rm -rf "$repo"; return 0; }
+    command dd if=/dev/zero of="$CLAUDE_CFG/headroom" bs=1024 count=$want status=none
+    echo "$want $(( $(stat -c %s "$CLAUDE_CFG/headroom") / 1024 ))"
+    cleanup_claude_cfg; rm -rf "$repo" )
+  read -r want got <<<"$(cfg_headroom)"
+  eq "cfg: $(( want / 1024 )) MB fit in the per-run tmpfs" "$want" "$got"
+  # the usage probe gets the same treatment and cleans its copy up itself
+  probe_cfg() ( STATE=$(mktemp -d); LOG=$STATE/log; CLAUDE_CFG_TMPFS=$STATE/shm; mkdir -p "$STATE/shm"
+    eval "$(sed -n '/^probe_usage()/,/^}/p' "$SRC")"   # the budget tests above leave a stub behind
+    CLAUDE_TOKEN_FILE=$STATE/token; echo tok > "$CLAUDE_TOKEN_FILE"
+    CLAUDE_CFG_TEMPLATE=$STATE/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    timeout() { shift; "$@"; }   # the box is a stub below, not a real sandbox
+    bwrap() { local prev= a cfg=; for a in "$@"; do [[ $prev == --bind && $a != "$CLAUDE_CFG_DIR" ]] && cfg=$a; prev=$a; done
+      echo wrote > "$cfg/probe-wrote"
+      printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":1},"seven_day":{"utilization":0.2,"resetsAt":2}}}}\n'; }
+    u=$(probe_usage 2>/dev/null)
+    echo "$(jq -r .five <<<"$u") $(ls -A "$STATE/shm" | wc -l) $(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+    rm -rf "$STATE" )
+  eq "cfg: the usage probe runs on a per-run copy and removes it" "0.1 0 seed" "$(probe_cfg)"
+  # the template is the only thing that must be right for a headless start
+  has "cfg: the template keeps the headless startup flags" 'hasCompletedOnboarding' "$(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+  has "cfg: the template keeps the trust flag"             'hasTrustDialogAccepted' "$(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+  # no code path reads or binds the old shared config dir any more
+  eq  "cfg: nothing refers to the old shared claude-config" "0" "$(grep -c 'STATE/claude-config' "$SRC")"
+else FAILS+=("itemB: sandbox_for missing"); fi
+
+# ---- itemB: Claude must never load user-level settings or keep a resumable session ---------------
+eq "claude: only project settings are loaded (no user CLAUDE.md)" "1" "$(printf '%s\n' "${CLAUDE_COMMON[@]}" | grep -cx -- '--setting-sources')"
+has "claude: the setting source is the project" '--setting-sources project' "${CLAUDE_COMMON[*]}"
+has "claude: sessions are not persisted"         '--no-session-persistence' "${CLAUDE_COMMON[*]}"
+eq "claude: no run resumes an old session" "0" "$(printf '%s\n%s\n' "$(sed -n '/^run_claude()/,/^}/p' "$SRC")" "$(sed -n '/^probe_usage()/,/^}/p' "$SRC")" | grep -cE -- '--resume|--continue')"
+# ---- itemA: the proxies themselves (local daemons on random ports, no outside network) --------
+if declare -F agent_proxy_start >/dev/null && command -v tinyproxy >/dev/null && command -v socat >/dev/null; then
+  # a changed allowlist restarts that agent's proxy only
+  proxy_restart() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; AGENT_PROXY_PORT_BASE=$(( 20000 + RANDOM % 20000 ))
+    agent_hosts() { case $1 in opencode) echo '^one\.example$' ;; kilo) echo '^two\.example$' ;; esac; }
+    agent_proxy_start opencode >/dev/null 2>&1 || { echo start-failed; return 0; }
+    agent_proxy_start kilo >/dev/null 2>&1 || { echo start-failed; return 0; }
+    o1=$(cat "$STATE/egress/opencode/tinyproxy.pid"); k1=$(cat "$STATE/egress/kilo/tinyproxy.pid")
+    agent_hosts() { case $1 in opencode) echo '^three\.example$' ;; kilo) echo '^two\.example$' ;; esac; }
+    agent_proxy_start opencode >/dev/null 2>&1
+    o2=$(cat "$STATE/egress/opencode/tinyproxy.pid"); k2=$(cat "$STATE/egress/kilo/tinyproxy.pid")
+    echo "opencode=$([[ $o1 != $o2 ]] && echo restarted || echo kept) kilo=$([[ $k1 == $k2 ]] && echo kept || echo restarted)"
+    kill "$o2" "$k2" 2>/dev/null
+    kill "$(cat "$STATE/egress/opencode/socat.pid")" "$(cat "$STATE/egress/kilo/socat.pid")" 2>/dev/null
+    rm -rf "$st" )
+  eq "egress: an allowlist change restarts only that agent's proxy" "opencode=restarted kilo=kept" "$(proxy_restart)"
+  # a peer's host, a raw IP and GitHub are refused with 403 (filtered), never 502 (upstream tried)
+  peer_refusal() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; port=$(( 20000 + RANDOM % 20000 ))
+    AGENT_PROXY_PORT_BASE=$port
+    agent_hosts() { case $1 in opencode) echo '^allowed\.example$' ;; kilo) echo '^peer\.example$' ;; esac; }
+    agent_proxy_start opencode >/dev/null 2>&1 || { echo no-proxy; return 0; }
+    code() { exec 3<>"/dev/tcp/127.0.0.1/$port" || { echo none; return; }
+      printf 'CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' "$1" "$1" >&3
+      local line=; read -r -t 5 line <&3; exec 3>&-
+      sed -nE 's/.* ([0-9]{3}) .*/\1/p' <<<"$line"; }
+    echo "peer=$(code peer.example) ip=$(code 1.2.3.4) github=$(code github.com)"
+    kill "$(cat "$STATE/egress/opencode/tinyproxy.pid")" "$(cat "$STATE/egress/opencode/socat.pid")" 2>/dev/null
+    rm -rf "$st" )
+  eq "egress: a peer's host, a raw IP and GitHub get 403, not 502" "peer=403 ip=403 github=403" "$(peer_refusal)"
+else echo "skip: proxy integration tests (tinyproxy or socat unavailable)"; fi
 # ---- item3: with real bwrap, one agent's credentials are invisible from another agent's sandbox
 bwrap_works() { bwrap --unshare-all --clearenv --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \
                        --proc /proc --dev /dev -- /usr/bin/true >/dev/null 2>&1; }
@@ -865,24 +1004,43 @@ if declare -F sandbox_for >/dev/null && bwrap_works; then
   # seen_by <agent>: the canaries visible inside that agent's sandbox, one per line
   seen_by() ( a=$1; repo=$(mktemp -d); st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
     HOME=$repo/home; mkdir -p "$HOME"; git -C "$repo" init -q
-    egress_up() { return 0; }; mkdir -p "$STATE/egress"; : > "$STATE/egress/proxy.sock"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }; mkdir -p "$STATE/egress"; : > "$STATE/egress/proxy.sock"
     mkdir -p "$AGENT_ROOT"/{opencode/data,opencode/home,kilo/data,vibe/home/.vibe,agy/data/keyrings,claude/home} "$STATE/claude-config"
+    CLAUDE_CFG_TEMPLATE=$st/claude-template; mkdir -p "$CLAUDE_CFG_TEMPLATE"
     echo CANARY-opencode      > "$AGENT_ROOT/opencode/data/auth.json"
     echo CANARY-kilo          > "$AGENT_ROOT/kilo/data/auth.json"
     echo CANARY-vibe          > "$AGENT_ROOT/vibe/home/.vibe/.env"
     echo CANARY-agy           > "$AGENT_ROOT/agy/data/keyrings/login.keyring"
-    echo CANARY-claude        > "$STATE/claude-config/canary.txt"
+    echo CANARY-claude        > "$CLAUDE_CFG_TEMPLATE/canary.txt"
+    echo CANARY-old-claude    > "$STATE/claude-config/canary.txt"
     echo CANARY-opencode-home > "$AGENT_ROOT/opencode/home/note"
     sandbox_for "$repo" "$a" >/dev/null || { echo "sandbox_for failed"; rm -rf "$repo"; return 0; }
+    echo CANARY-opencode-home > "$AGENT_ROOT/opencode/home/note"
+    sandbox_for "$repo" "$a" >/dev/null
     "${SANDBOX[@]}" -- /usr/bin/grep -rhF -e CANARY-opencode -e CANARY-kilo -e CANARY-vibe -e CANARY-agy \
-      -e CANARY-claude -e CANARY-opencode-home "$AGENT_ROOT" "$STATE/claude-config" 2>/dev/null | sort -u
-    rm -rf "$repo" "$st" )
+      -e CANARY-claude -e CANARY-old-claude -e CANARY-opencode-home "$AGENT_ROOT" "$CLAUDE_CFG_DIR" "$STATE/claude-config" 2>/dev/null | sort -u
+    cleanup_claude_cfg; rm -rf "$repo" "$st" )
   eq "canary: opencode sees its own login and home" "CANARY-opencode
 CANARY-opencode-home" "$(seen_by opencode)"
   eq "canary: kilo sees only its own"               "CANARY-kilo"   "$(seen_by kilo)"
   eq "canary: agy sees only its own"                "CANARY-agy"    "$(seen_by agy)"
   eq "canary: vibe sees only its own"               "CANARY-vibe"   "$(seen_by vibe)"
   eq "canary: claude sees only its own"             "CANARY-claude" "$(seen_by claude)"
+  # itemE: files written in repo A's home/cache are gone when the agent runs in repo B; auth stays
+  repo_canary() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }; mkdir -p "$STATE/egress"; : > "$STATE/egress/proxy.sock"
+    a=$st/a; b=$st/b; mkdir -p "$a" "$b"; git -C "$a" init -q; git -C "$b" init -q
+    sandbox_for "$a" opencode >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+    "${SANDBOX[@]}" -- /usr/bin/bash -c 'echo SECRET > "$HOME/canary"; echo SECRET > "$XDG_CACHE_HOME/canary"'
+    sandbox_for "$a" opencode >/dev/null
+    same=$("${SANDBOX[@]}" -- /usr/bin/bash -c 'grep -rlF SECRET "$HOME" "$XDG_CACHE_HOME" 2>/dev/null | wc -l')
+    mkdir -p "$AGENT_ROOT/opencode/data"; echo AUTH > "$AGENT_ROOT/opencode/data/auth.json"
+    sandbox_for "$b" opencode >/dev/null
+    other=$("${SANDBOX[@]}" -- /usr/bin/bash -c 'grep -rlF SECRET "$HOME" "$XDG_CACHE_HOME" 2>/dev/null | wc -l')
+    printf 'same=%s other=%s auth=%s\n' "$same" "$other" \
+      "$("${SANDBOX[@]}" -- /usr/bin/bash -c 'cat "$XDG_DATA_HOME/auth.json" 2>/dev/null')"
+    rm -rf "$st" )
+  eq "canary: repo A's home/cache are invisible on repo B, auth survives" "same=2 other=0 auth=AUTH" "$(repo_canary)"
 else echo "skip: item3 canary scans (bwrap or sandbox_for unavailable)"; fi
 # ---- item3: migration between the old shared dirs and the per-agent layout -------------------
 mig_fixture() ( umask 077; d=$(mktemp -d)
@@ -1209,9 +1367,9 @@ lim_probe() ( root=$(mktemp -d); f=$root/run.jsonl; echo '{}' > "$f"
          api=$(free_limited "$f")
          echo "${plain:-none}|${api:-none}"; rm -rf "$root" )
 eq "rate limits: anchored to API errors, not ordinary stderr" "none|0" "$(lim_probe)"
-anchor_probe() ( orig=( "${AGENT_HOSTS[@]}" ); AGENT_HOSTS=('api.anthropic.com')
+anchor_probe() ( orig=( "${AGENT_HOSTS_OPENCODE[@]}" ); AGENT_HOSTS_OPENCODE=('api.anthropic.com')
          bad=$(config_errors)
-         AGENT_HOSTS=("${orig[@]}"); good=$(config_errors)
+         AGENT_HOSTS_OPENCODE=("${orig[@]}"); good=$(config_errors)
          [[ $bad == *'not anchored'* && -z $good ]] && echo ok || echo "bad=[$bad] good=[$good]" )
 eq "proxies: config_errors requires ^...$ on every host filter" "ok" "$(anchor_probe)"
 deps_probe() ( root=$(mktemp -d); d=$root/repo; mkdir -p "$d/node_modules" "$STATE/deps"

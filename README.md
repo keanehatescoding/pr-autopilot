@@ -39,12 +39,14 @@ the worktree, the repo's git data (your clone's config, hooks and refs read-only
 `~/.claude` login and the bot's own files are invisible. Free agents also get untracked secret-bearing files in
 the worktree (`.env*`, keys, `.npmrc`, `.netrc`, credentials, ...) masked inside the sandbox
 (`LEFTOVER_SECRET_GLOBS`); Claude keeps them visible because its tests need `.env`.
+Claude's config dir is a fresh copy of `templates/claude-config` on a tmpfs for every run (the usage probe too),
+thrown away afterwards: nothing a run caches or writes there reaches the next one.
 Claude logs in with the **bot's own token** (`state/claude-token`, made with `claude setup-token`; same plan, same
 budget gates). It is handed over on a file descriptor and scrubbed from the commands Claude runs. Without a token
 the Claude fallback is off (you get one notification) and free agents keep working. On top of that,
 a bot-only config (`state/agent-config`, from `ALLOWED_TOOLS` + `FREE_EXTRA_BASH`) denies by default: no gh,
 git push or web, and none of your own opencode/kilo configs, plugins or MCP servers. If an agent edits files but
-can't commit, the bot commits them for it. Their session history lives in `state/agent-data`, not in your app. Repos that contain their own
+can't commit, the bot commits them for it. Their session history lives in `state/agents/<agent>/data`, not in your app; each repo gets a clean home and cache. Repos that contain their own
 opencode/kilo config go straight to Claude. Any agent's commit touching `.github/workflows`, `CLAUDE.md`,
 `AGENTS.md`, `.claude/`, `.mcp.json` or opencode/kilo config is never pushed (`PROTECTED_PATHS`).
 Note: free models may let their provider log or train on the code they see (you chose: all repos).
@@ -92,6 +94,7 @@ ntfy app. The topic is stored in `state/ntfy-topic`, outside the repo, because a
     ./autopilot.sh usage               # read plan usage now
     DRY_RUN=1 ./autopilot.sh tick      # show decisions, change nothing
     ./autopilot.sh selftest            # run each free agent in a throwaway repo; checks the sandbox holds (incl. a canary file outside it)
+    ./autopilot.sh learn-hosts         # learn each agent's egress hosts behind a logging proxy; paste the reviewed list into config.sh
     ./autopilot.sh notify-test         # send a test notification
     ./autopilot.sh set-claude-token    # save the bot's Claude token (from `claude setup-token`) and test it
     ./autopilot.sh version             # the running install: fix31, fix31+2 (commits since), -dirty (uncommitted edits)

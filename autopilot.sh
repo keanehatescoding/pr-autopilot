@@ -6,7 +6,7 @@
 # Design rule: everything that is just waiting/checking is plain shell + gh (free).
 # Claude is only started when there is real work AND the plan has room (it is also used interactively).
 #
-# Usage: autopilot.sh [tick|status|doctor|version|models|trial|usage|selftest|notify-test|set-claude-token|agy-login|set-mistral-key|migrate-agents]      DRY_RUN=1 autopilot.sh tick
+# Usage: autopilot.sh [tick|status|doctor|version|models|trial|usage|selftest|learn-hosts|notify-test|set-claude-token|agy-login|set-mistral-key|migrate-agents]      DRY_RUN=1 autopilot.sh tick
 set -uo pipefail
 # State and transcripts contain full tool output from private repos: never create them
 # world-readable, even when the invoking shell has a permissive umask (push_wt/park_pr only
@@ -207,6 +207,8 @@ in_window() {
 runs_today() { cat "$STATE/runs-$(today)" 2>/dev/null || echo 0; }
 
 # ---------------------------------------------------------------- budget ----
+# --setting-sources project: only the repo's own settings. A canary in the config dir's CLAUDE.md
+# and in ~/.claude/CLAUDE.md was not read (the project's was), so the owner's memory can't leak in.
 CLAUDE_COMMON=(--strict-mcp-config --setting-sources project --no-session-persistence)
 
 # Extract the plan's utilization from a stream-json transcript on stdin.
@@ -220,25 +222,28 @@ parse_rate() {
 # A ~3k-token Haiku call: the cheapest way to read current utilization. It runs in its own sandbox with the
 # bot's token and config and the agent proxy (api.anthropic.com), never the owner's ~/.claude login.
 probe_usage() {
-  local u sock="$STATE/egress/proxy.sock" pd="$STATE/usage-probe" v
+  local u sock pd="$STATE/usage-probe" v cfg
   local -a box run
   [[ -s $CLAUDE_TOKEN_FILE ]] || { log "  usage probe skipped: no bot Claude token"; return 0; }
-  egress_up || return 0
-  mkdir -p "$pd" "$STATE/claude-config"
+  agent_proxy_start claude || return 0
+  sock=$AGENT_PROXY_SOCK
+  cfg=$(claude_cfg_copy) || { log "  usage probe skipped: no writable Claude config"; return 0; }
+  mkdir -p "$pd"
   box=(bwrap --die-with-parent --new-session --unshare-all --clearenv
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/bin /sbin --symlink usr/lib /lib --symlink usr/lib /lib64
     --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run --tmpfs /var --tmpfs /home --tmpfs /root
-    --bind "$pd" "$pd" --bind "$STATE/claude-config" "$STATE/claude-config"
+    --bind "$pd" "$pd" --bind "$cfg" "$CLAUDE_CFG_DIR"
     --bind "$sock" "$sock" --setenv EGRESS_SOCK "$sock" --chdir "$pd"
     --setenv PATH /usr/local/bin:/usr/bin --setenv HOME "$pd" --setenv TMPDIR /tmp --setenv TERM dumb
     --setenv LANG "${LANG:-C.UTF-8}" --setenv SHELL /usr/bin/bash
-    --setenv CLAUDE_CONFIG_DIR "$STATE/claude-config" --setenv CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR 3
+    --setenv CLAUDE_CONFIG_DIR "$CLAUDE_CFG_DIR" --setenv CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR 3
     --setenv CLAUDE_CODE_SUBPROCESS_ENV_SCRUB 1 --setenv DISABLE_AUTOUPDATER 1)
   for v in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do box+=(--setenv $v "http://127.0.0.1:$EGRESS_PORT"); done
   [[ -d /opt ]] && box+=(--ro-bind /opt /opt)   # /usr/bin/claude is a wrapper that runs /opt/claude-code
   run=(/usr/bin/bash -c "$EGRESS_SHIM" egress)
   u=$(echo "Reply with just: ok" | timeout 120 "${box[@]}" -- "${run[@]}" claude -p --model haiku --max-turns 1 \
         --output-format stream-json --verbose --tools "" "${CLAUDE_COMMON[@]}" 3<"$CLAUDE_TOKEN_FILE" 2>/dev/null | parse_rate)
+  rm -rf -- "${cfg:?}"
   [[ -n $u ]] && echo "$u" > "$STATE/usage.json"
   echo "$u"
 }
@@ -380,6 +385,28 @@ agent_dirs() {
   esac
   AHOME="$AGENT_ROOT/$1/home"; ADATA="$AGENT_ROOT/$1/data"; ACACHE="$AGENT_ROOT/$1/cache"
 }
+# agent_reset_for_repo <agent> <repo-dir>: one repo's agent home and cache never carry into
+# another's. The logins live outside those two (opencode/kilo auth.json and agy's keyrings in
+# data, vibe's key in home/.vibe/.env, Claude's token in state/), so they survive the wipe.
+# agent_config rewrites its own settings just before the sandbox, so those are kept too.
+AGENT_KEEP_FILES=(.vibe/.env .vibe/auth_mechanism.json .vibe/config.toml .gemini/antigravity-cli/settings.json)
+agent_reset_for_repo() {
+  local ag=$1 repo old mark="$AGENT_ROOT/$1/.last-repo" keep="$AGENT_ROOT/$1/.keep" rel
+  repo=$(realpath -e "$2" 2>/dev/null || printf '%s' "$2")
+  old=$(cat "$mark" 2>/dev/null)
+  [[ $old == "$repo" ]] && return 0
+  rm -rf -- "$keep"; mkdir -p -m700 "$keep"
+  for rel in "${AGENT_KEEP_FILES[@]}"; do
+    [[ -f $AHOME/$rel ]] || continue
+    mkdir -p -- "$keep/$(dirname "$rel")" && cp -p -- "$AHOME/$rel" "$keep/$rel"
+  done
+  [[ -d $AHOME || -d $ACACHE ]] && chmod -R u+w -- "$AHOME" "$ACACHE" 2>/dev/null
+  find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null
+  # fail closed: never start repo B with repo A's files still visible
+  [[ -z $(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null) ]] || return 1
+  cp -a -- "$keep/." "$AHOME/" 2>/dev/null; rm -rf -- "$keep"
+  write_atomic "$mark" "$repo"
+}
 agent_config() {
   local rules perm a
   rules=$({ printf '%s\n' "${ALLOWED_TOOLS[@]}" | sed -n 's/^Bash(\(.*\):\*)$/\1/p'; printf '%s\n' "${FREE_EXTRA_BASH[@]}"; } | jq -R . | jq -sc '
@@ -404,7 +431,7 @@ agent_config() {
     [[ -f $HOME/.local/share/$a/auth.json ]] && ln -sf "$HOME/.local/share/$a/auth.json" "$ADATA/auth.json"
   done
   # agy and vibe get the same command allowlist. Both deny anything else in headless mode.
-# (their model API hosts are in AGENT_HOSTS, config.sh)
+# (their model API hosts are in AGENT_HOSTS_<AGENT>, config.sh)
   # Their home config is rewritten before every run: the agent home is writable, so an agent
   # that granted itself more there would only keep it until the next run.
   local allow; allow=$(jq -c '[to_entries[] | select(.value=="allow") | .key | select(endswith(" *") | not)]' <<<"$rules")
@@ -478,8 +505,8 @@ migrate_agents() { # [--revert]
 # Visible: /usr, /etc, the worktree (rw), the repo's git objects + this worktree's git dir (rw),
 # the rest of that .git read-only (config, hooks, refs: no planting hooks in your clone),
 # the bot's agent config (ro) / data / cache / home, the agent's own login, and toolchains
-# (~/.local/bin, uv, pnpm, rustup, ~/.cargo/bin) read-only. No network except through the egress
-# proxy, which allows only AGENT_HOSTS (see sandbox_for).
+# (~/.local/bin, uv, pnpm, rustup, ~/.cargo/bin) read-only. No network except through the agent's
+# own egress proxy, filtered to that agent's hosts (see sandbox_for).
 # Bot-only git excludes: dependency/build artifacts are never committed, and survive `git clean`
 # between runs (so installs are reused). Used inside the sandbox and by the bot's own git calls.
 BOT_EXCLUDES="$AGENT_CFG/git-excludes"; mkdir -p "$AGENT_CFG"
@@ -492,24 +519,53 @@ SANDBOX=()
 # keyring lives in agy's own data dir (agents/agy/data/keyrings/), signed in once with
 # `autopilot.sh agy-login`.
 # Its password is fixed: like opencode's auth.json, the protection is that only the bot sees it.
-# agy's model API host is in AGENT_HOSTS (config.sh): agy reaches it through the egress proxy.
+# agy's model API host is in AGENT_HOSTS_AGY (config.sh): agy reaches it through its own egress proxy.
 AGY_KEYRING=(/usr/bin/bash -c 'mkdir -m700 -p "$XDG_RUNTIME_DIR"; exec dbus-run-session -- /usr/bin/bash -c '\''
   eval "$(printf pr-autopilot | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null)"; exec "$@"'\'' agy "$@"' agy)
-# Agents have no network of their own. Their traffic goes through a host proxy (tinyproxy, filtered
-# to AGENT_HOSTS) reached over a unix socket: inside the sandbox a socat listener on 127.0.0.1:8899
-# bridges to that socket, and EGRESS_RUN starts it before the agent's command. Test code run by an
-# agent is no exception: it gets the same proxy and no other route out. egress_up keeps the host side
-# running and restarts it when the allowlist changes. The host daemons are the bot's own (not the
-# sandbox's), so they start on the first sandboxed step of a tick and survive it.
+# Agents have no network of their own. Each agent has its own host proxy (tinyproxy, filtered to
+# that agent's list) reached over its own unix socket: inside the sandbox a socat listener on
+# 127.0.0.1:8899 bridges to that socket, and EGRESS_RUN starts it before the agent's command. Test
+# code run by an agent is no exception: it gets the same proxy and no other route out.
+# agent_proxy_start keeps the host side running and restarts only that agent's proxy when its
+# allowlist changes. The host daemons are the bot's own (not the sandbox's), so they start on the
+# first sandboxed step of a tick and survive it.
 EGRESS_PORT=8899          # the port inside each sandbox's own network namespace, where the bridge listens
 EGRESS_DEPS_PORT=8898     # host port of the dependency installs' proxy (registries only), see egress_deps_up
+AGENT_PROXY_PORT_BASE=8910 # host ports of the agents' own proxies: one per agent, never shared
+AGENT_PROXY_SOCK=         # the socket agent_proxy_start made, for the sandbox being built
+AGENT_LEARN=${AGENT_LEARN:-0}   # 1: log every host an agent asks for, deny nothing (learn-hosts)
 EGRESS_SHIM='socat TCP-LISTEN:8899,fork,bind=127.0.0.1 UNIX-CONNECT:"$EGRESS_SOCK" 3<&- 2>/dev/null &
 for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/8899) 2>/dev/null && break; sleep 0.05; done
 exec "$@"'
 EGRESS_RUN=()   # the command prefix that starts the bridge inside the sandbox; empty without the proxy
+egress_filter() { # <dir> [allowed host regex...]: the proxy's filter file; an empty list denies everything
+  local dir=$1; shift
+  mkdir -p "$dir"
+  if (( $# )); then printf '%s\n' "$@" > "$dir/allow.new"; else : > "$dir/allow.new"; fi
+}
+agent_hosts() { # <agent> [learn]: its allowlist, one anchored regex per line (nothing for none)
+  local a=${1:-} v h
+  case $a in
+    none) return 0 ;;   # untrusted code (grading a trial): no route out
+    opencode|kilo|agy|vibe|claude) ;;
+    *) return 1 ;;
+  esac
+  if [[ ${2:-$AGENT_LEARN} == 1 ]]; then printf '%s\n' '.*'; return 0; fi   # learn: log everything
+  v="AGENT_HOSTS_${a^^}"
+  declare -p "$v" >/dev/null 2>&1 || return 1
+  local -n hosts=$v
+  printf '%s\n' "${hosts[@]}"
+  unset -n hosts
+}
+agent_proxy_port() { # <agent>: its own host port (none gets one after the agents)
+  local i
+  if [[ ${1:-} == none ]]; then echo $(( AGENT_PROXY_PORT_BASE + ${#AGENT_NAMES[@]} )); return 0; fi
+  for i in "${!AGENT_NAMES[@]}"; do [[ ${AGENT_NAMES[i]} == "$1" ]] && { echo $(( AGENT_PROXY_PORT_BASE + i )); return 0; }; done
+  return 1
+}
 egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restarts a host proxy and its socket in <dir>; returns 1 when they don't come up
   local dir=$1 port=$2 i pid old; shift 2
-  mkdir -p "$dir"; printf '%s\n' "$@" > "$dir/allow.new"
+  egress_filter "$dir" "$@"
   if ! cmp -s "$dir/allow.new" "$dir/allow.txt" 2>/dev/null || ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     mv "$dir/allow.new" "$dir/allow.txt"
     old=$(cat "$dir/tinyproxy.pid" 2>/dev/null)
@@ -537,7 +593,16 @@ egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restar
   log "  the host egress proxy on port $port did not start (see $LOG); sandboxed commands that need it can't reach their hosts until it does"
   return 1
 }
-egress_up() { egress_start "$STATE/egress" "$EGRESS_PORT" "${AGENT_HOSTS[@]}"; }                 # agents: model APIs and GitHub
+agent_proxy_start() { # <agent> [learn]: start that agent's own filtered proxy; sets AGENT_PROXY_SOCK
+  local ag=${1:-} learn=${2:-${AGENT_LEARN:-0}} dir port
+  local -a hosts=()
+  agent_proxy_port "$ag" >/dev/null || return 1
+  dir="$STATE/egress/$ag"; port=$(agent_proxy_port "$ag")
+  while IFS= read -r h; do hosts+=("$h"); done < <(agent_hosts "$ag" "$learn")
+  if (( ${#hosts[@]} )); then egress_start "$dir" "$port" "${hosts[@]}" || return 1
+  else egress_start "$dir" "$port" || return 1; fi
+  AGENT_PROXY_SOCK="$dir/proxy.sock"
+}
 egress_deps_up() { egress_start "$STATE/egress-deps" "$EGRESS_DEPS_PORT" "${DEPS_HOSTS[@]}"; }   # dependency installs: package registries only
 # bwrap creates its mount point on the host if the destination path doesn't exist. An empty
 # package.json/.gitmodules left behind that way is swept up by commit_leftovers and then makes
@@ -558,6 +623,48 @@ cleanup_sandbox_placeholders() {
   SANDBOX_PLACEHOLDERS=()
 }
 
+# Claude's config dir is never shared between runs: templates/claude-config is a pristine,
+# committed seed, and every run (the usage probe too) gets a writable copy of it on a tmpfs,
+# thrown away afterwards. Caches, transcripts or a CLAUDE.md poisoned by one run can't reach
+# the next, and the agent never sees the template itself.
+CLAUDE_CFG_DIR=/run/claude-config
+CLAUDE_CFG_TEMPLATE="${CLAUDE_CFG_TEMPLATE:-$HERE/templates/claude-config}"
+CLAUDE_CFG= CLAUDE_CFG_RUNS=()
+claude_cfg_base() { # print the tmpfs to put per-run configs on (the one with the most room)
+  local b free best= max=-1
+  for b in ${CLAUDE_CFG_TMPFS:+"$CLAUDE_CFG_TMPFS"} "${XDG_RUNTIME_DIR:-}" /dev/shm "${TMPDIR:-}" /tmp; do
+    [[ -n $b && -d $b && -w $b ]] || continue
+    # an explicit override is used even on disk (the tests do that); otherwise only a real tmpfs
+    [[ -n ${CLAUDE_CFG_TMPFS:-} ]] || [[ $(stat -f -c %T "$b" 2>/dev/null) == tmpfs ]] || continue
+    free=$(df -Pk "$b" 2>/dev/null | awk 'NR==2{print $4}')
+    (( ${free:-0} > max )) && { max=$free; best=$b; }
+  done
+  [[ -n $best ]] && printf '%s\n' "$best"
+}
+sweep_claude_cfg() { # <base>: drop copies left by a run killed before its cleanup
+  find "$1" -mindepth 1 -maxdepth 1 -type d -name "pr-autopilot-claude-$UID.*" \
+    -mmin +"${CLAUDE_CFG_KEEP_MIN:-1440}" -exec rm -rf -- {} + 2>/dev/null
+}
+claude_cfg_copy() { # make one fresh writable copy of the template and print its path
+  local b d
+  [[ -d $CLAUDE_CFG_TEMPLATE ]] || return 1
+  b=$(claude_cfg_base) || return 1
+  d=$(mktemp -d "$b/pr-autopilot-claude-$UID.XXXXXX") || return 1
+  if ! cp -a "$CLAUDE_CFG_TEMPLATE/." "$d/"; then rm -rf -- "$d"; return 1; fi
+  sweep_claude_cfg "$b"
+  printf '%s\n' "$d"
+}
+claude_cfg_new() { # for sandbox_for: a per-run copy, cleaned by the next one or at exit
+  cleanup_claude_cfg
+  CLAUDE_CFG=$(claude_cfg_copy) || return 1
+  CLAUDE_CFG_RUNS+=("$CLAUDE_CFG")
+}
+cleanup_claude_cfg() {
+  local d
+  for d in "${CLAUDE_CFG_RUNS[@]}"; do [[ -n $d ]] && rm -rf -- "${d:?}"; done
+  CLAUDE_CFG_RUNS=() CLAUDE_CFG=
+}
+
 sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy); deps = a dependency install (the registry proxy,
   # its own home and cache, no agent config or login); net = the step's own network, for interactive logins.
   # <agent> is mandatory outside deps mode and must be one of AGENT_NAMES, or none for a sandbox that must
@@ -572,6 +679,7 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   common=$(git -C "$d" rev-parse --path-format=absolute --git-common-dir) || return 1
   gd=$(git -C "$d" rev-parse --path-format=absolute --git-dir) || return 1
   mkdir -p "$home" "$cache" "$cfg" "$data"
+  [[ $mode == deps || $ag == none ]] || agent_reset_for_repo "$ag" "$d" || return 1
   EGRESS_RUN=()
   SANDBOX=(bwrap --die-with-parent --new-session --unshare-all --clearenv
     --setenv DISABLE_AUTOUPDATER 1 --setenv DISABLE_UPDATES 1
@@ -581,7 +689,7 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   if [[ $mode == net ]]; then SANDBOX+=(--share-net)
   else
     if [[ $mode == deps ]]; then egress_deps_up || return 1; sock="$STATE/egress-deps/proxy.sock"
-    else egress_up || return 1; sock="$STATE/egress/proxy.sock"; fi
+    else agent_proxy_start "$ag" || return 1; sock=$AGENT_PROXY_SOCK; fi
     SANDBOX+=(--bind "$sock" "$sock" --setenv EGRESS_SOCK "$sock")
     for v in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do SANDBOX+=(--setenv $v "http://127.0.0.1:$EGRESS_PORT"); done
     # The bridge is a plain HTTP CONNECT proxy (not SOCKS); ALL_PROXY stays http:// because every
@@ -626,8 +734,8 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
     --setenv GIT_CONFIG_KEY_2 core.excludesFile --setenv GIT_CONFIG_VALUE_2 "$BOT_EXCLUDES")
   [[ -d $d/.venv ]] && SANDBOX+=(--setenv VIRTUAL_ENV "$d/.venv")
   if [[ $ag == claude ]]; then   # bot-only Claude config; token arrives on fd 3; scrubbed from subprocesses
-    mkdir -p "$STATE/claude-config"
-    SANDBOX+=(--bind "$STATE/claude-config" "$STATE/claude-config" --setenv CLAUDE_CONFIG_DIR "$STATE/claude-config"
+    claude_cfg_new || return 1
+    SANDBOX+=(--bind "$CLAUDE_CFG" "$CLAUDE_CFG_DIR" --setenv CLAUDE_CONFIG_DIR "$CLAUDE_CFG_DIR"
       --setenv CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR 3 --setenv CLAUDE_CODE_SUBPROCESS_ENV_SCRUB 1
       --setenv DISABLE_AUTOUPDATER 1)
   else
@@ -2507,7 +2615,7 @@ tick() {
     exit 143
   }
   trap on_tick_abort TERM INT
-  trap cleanup_sandbox_placeholders EXIT
+  trap 'cleanup_sandbox_placeholders; cleanup_claude_cfg' EXIT
   # A bash error inside $(...) (e.g. an unbound variable under set -u) kills only that subshell, so
   # the tick carries on and nothing notices (2026-11-08: a bare `local sid` silently discarded every
   # free-agent result for an hour). Keep this tick's stderr; report the previous tick's script errors.
@@ -2647,6 +2755,39 @@ EOF
     [[ -n $out && -z $leaked ]] || ok=1
   done
   rm -rf "$t"; return $ok
+}
+
+# ---- Learning an agent's egress hosts -------------------------------------------------------
+# In learn mode (AGENT_LEARN=1) an agent's proxy logs every host it asks for and denies nothing.
+# learn-hosts runs the selftest (and Claude's usage probe) that way, then prints the anchored
+# allowlist each agent actually used. Paste the reviewed lines into config.sh, then run the
+# selftest again with the lists locked.
+learned_hosts() { # <agent>: anchored patterns for every host it asked its proxy for
+  local f="$STATE/egress/$1/tinyproxy.log"
+  [[ -f $f ]] || return 0
+  sed -nE -e 's/.*: CONNECT ([^:]+):[0-9]+ HTTP.*/\1/p' \
+           -e 's#.*: [A-Z]+ https?://([^/:]+)(:[0-9]+)?/.*#\1#p' "$f" |
+    $GREP -E '^[A-Za-z0-9][A-Za-z0-9.-]*$' | $GREP -vE '^[0-9.]+$' |
+    $GREP -vxE 'localhost|127\.0\.0\.1' | sort -u | sed 's/\./\\./g; s/^/^/; s/$/\$/'
+}
+learn_hosts() { # run the selftest behind logging proxies, then print each agent's allowlist
+  local a
+  for a in opencode kilo agy vibe claude; do
+    [[ -f $STATE/egress/$a/tinyproxy.pid ]] && kill "$(cat "$STATE/egress/$a/tinyproxy.pid")" 2>/dev/null
+    rm -f "$STATE/egress/$a/tinyproxy.log"
+  done
+  AGENT_LEARN=1 selftest
+  [[ -s $CLAUDE_TOKEN_FILE ]] && AGENT_LEARN=1 probe_usage >/dev/null
+  for a in opencode kilo agy vibe claude; do
+    printf 'AGENT_HOSTS_%s=(\n' "${a^^}"
+    learned_hosts "$a" | sed 's/^/  /'
+    printf ')\n'
+  done
+  # never leave an unfiltered proxy behind
+  for a in opencode kilo agy vibe claude; do
+    [[ -f $STATE/egress/$a/tinyproxy.pid ]] && kill "$(cat "$STATE/egress/$a/tinyproxy.pid")" 2>/dev/null
+  done
+  return 0
 }
 
 # ---- Free model trials: rank the free models by a fixed small task and their live record ----
@@ -3169,9 +3310,10 @@ config_errors() {
   done
   # Tinyproxy's Filter matches substrings when unanchored: api.anthropic.com.attacker.tld would
   # pass a bare api.anthropic.com pattern. Every entry must be anchored at both ends.
-  for v in AGENT_HOSTS DEPS_HOSTS; do
+  for v in AGENT_HOSTS_OPENCODE AGENT_HOSTS_KILO AGENT_HOSTS_AGY AGENT_HOSTS_VIBE AGENT_HOSTS_CLAUDE DEPS_HOSTS; do
     declare -p "$v" >/dev/null 2>&1 || { echo "$v is not defined"; continue; }
     local -n hosts=$v
+    (( ${#hosts[@]} )) || echo "$v is empty: that route would be denied entirely"
     local h; for h in "${hosts[@]}"; do
       [[ $h == ^*\$ ]] || echo "$v entry \"$h\" is not anchored with ^ and $"
     done
@@ -3423,6 +3565,7 @@ case "${1:-tick}" in
   tick)   tick ;;
   usage)  probe_usage | jq . ;;
   selftest) selftest ;;
+  learn-hosts) learn_hosts ;;
   status) show_status ;;
   doctor) doctor ;;
   version) bot_version ;;
@@ -3477,6 +3620,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     sandbox_for "$t" claude || { echo "sandbox setup failed"; exit 1; }
     u=$(echo "Reply with just: ok" | timeout 120 "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" claude -p --model haiku --max-turns 1 \
           --output-format stream-json --verbose --tools "" "${CLAUDE_COMMON[@]}" 3<"$CLAUDE_TOKEN_FILE" 2>&1 | tee "$LOGS/tokentest.jsonl" | parse_rate)
+    cleanup_claude_cfg
     rm -rf "$t"
     if [[ -n $u ]]; then echo "$u" > "$STATE/usage.json"; jq -r '"Works. Plan usage now: 5h \(.five*100|floor)%, week \(.seven*100|floor)%"' <<<"$u"
     else echo "The test call failed; see $LOGS/tokentest.jsonl"; exit 1; fi ;;
@@ -3487,7 +3631,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
   mwg-dismiss) shift; mwg_dismiss_cli "$@" ;;   # mwg-dismiss <repo> <file> <ruleId> [guideId] [reason]; writes $MWG_DISMISSED
   migrate-agents) shift; migrate_agents "$@" ;;   # move the old shared agent dirs to/from the per-agent layout (--revert)
   notify-test) notify normal "pr-autopilot: test notification" "Notifications work. $(date '+%F %T')" "test-$(date +%s)" ;;
-  *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key|mwg-dismiss|migrate-agents]"; exit 2 ;;
+  *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|learn-hosts|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key|mwg-dismiss|migrate-agents]"; exit 2 ;;
 esac
 }
 # ---------------------------------------------------------------------------
