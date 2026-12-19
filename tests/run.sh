@@ -838,12 +838,22 @@ if declare -F sandbox_for >/dev/null; then
     printf '%s %s\n' "$(cat "$AGENT_ROOT/kilo/data/kilo/auth.json")" "$(cat "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite")"
     rm -rf "$st" )
   eq "agents: kilo's login survives the wipe and a refresh persists" "TOKEN2 KEYRING" "$(repo_switch_kilo)"
-  # an interrupted reset leaves .keep: even the same repo must fail closed, and the backup stays
-  keep_blocks() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+  # an interrupted reset: complete the restore if the wipe had finished, else keep the backup and redo
+  keep_recover() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+    echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"
     repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q; echo "$(realpath -e "$repo")" > "$AGENT_ROOT/vibe/.last-repo"
     agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
-    echo "$r $([[ -d $AGENT_ROOT/vibe/.keep ]] && echo kept || echo gone)"; rm -rf "$st" )
-  eq "agents: a leftover .keep fails closed and is kept" "1 kept" "$(keep_blocks)"
+    echo "$r $(cat "$AHOME/.vibe/.env" 2>/dev/null) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
+    rm -rf "$st" )
+  eq "agents: an interrupted restore is completed on the next run" "0 KEY nokeep" "$(keep_recover)"
+  keep_stale() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep" "$AGENT_ROOT/vibe/home/x" "$AGENT_ROOT/vibe/cache"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $(compgen -G "$AGENT_ROOT/vibe/.keep.stale-*" | wc -l) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
+    rm -rf "$st" )
+  eq "agents: an interrupted wipe keeps its backup and starts over" "0 1 nokeep" "$(keep_stale)"
   # a kept path that is a symlink (a repo test can plant one) is never copied out of the sandbox
   keep_symlink() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
     mkdir -p "$HOME" "$AGENT_ROOT/vibe/home/.vibe" "$AGENT_ROOT/vibe/cache"
@@ -1058,15 +1068,18 @@ egress-learn/opencode 19200" "$(learn_iso)"
 learn_state() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
   egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
   repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
-  agent_dirs kilo; mkdir -p "$AHOME" "$ADATA/kilo" "$ADATA/kilo-uts"
-  echo HISTORY > "$ADATA/session.json"; echo LOGIN > "$ADATA/kilo/auth.json"
+  agent_dirs kilo; mkdir -p "$AHOME" "$ADATA/kilo-uts"
+  echo HISTORY > "$ADATA/session.json"
+  echo '{"grant":{"key":"learn-credential-1","refresh":"learn-refresh-1"}}' > "$ADATA/kilo-uts/production.active.cred"
+  echo HOSTSECRET > "$st/host-secret"; ln -s "$st/host-secret" "$ADATA/kilo-uts/production.evil.cred"
   AGENT_LEARN=1 sandbox_for "$repo" kilo >/dev/null || { echo failed; rm -rf "$st"; return 0; }
   ld=$STATE/egress-learn/state/kilo/data
-  printf '%s %s %s\n' "$(cat "$ld/kilo/auth.json" 2>/dev/null)" \
+  printf '%s %s %s %s\n' "$(jq -r .grant.key "$ld/kilo-uts/production.active.cred" 2>/dev/null)" \
     "$([[ -e $ld/session.json ]] && echo leaked || echo clean)" \
+    "$([[ -e $ld/kilo-uts/production.evil.cred ]] && echo leaked || echo clean)" \
     "$(printf '%s\n' "${SANDBOX[@]}" | grep -cE "^($ADATA|$AHOME)(/|$)")"
   rm -rf "$st" )
-eq "egress: learning gets isolated state with only the login" "LOGIN clean 0" "$(learn_state)"
+eq "egress: learning gets isolated state with only real login files" "learn-credential-1 clean clean 0" "$(learn_state)"
 # the learn switch belongs to learn-hosts: never inherited from the environment
 has "learn: AGENT_LEARN starts at 0 (not from the environment)" 'AGENT_LEARN=0' "$(sed -n '/^AGENT_LEARN=/p' "$SRC")"
 has "learn: learn-hosts is the one place that turns it on" 'AGENT_LEARN=1' "$(sed -n '/^learn_hosts() {/,/^}/p' "$SRC")"
@@ -1716,11 +1729,21 @@ has "mwg read-only MWG_TOOLS" 'MWG_TOOLS="${MWG_TOOLS:-$HOME/.local/share/pr-aut
 has "secret_in intact" 'known_secrets' "$(sed -n '/^secret_in() {/,/^}/p' "$SRC")"
 # the bot's own kilo account store (file backend) is a credential source the scan must know
 ks_bot() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
-  mkdir -p "$HOME" "$AGENT_ROOT/kilo/data/kilo"; CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
-  echo '{"kilo":{"type":"oauth","access":"BOTKILO-TOKEN-123456"}}' > "$AGENT_ROOT/kilo/data/kilo/auth.json"
+  mkdir -p "$HOME" "$AGENT_ROOT/kilo/data/kilo-uts"; CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
+  echo '{"grant":{"key":"botkilo-credential-1","refresh":"botkilo-refresh-1"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/production.active.cred"
+  echo botkilo-history-1 > "$STATE/kilo-secret-history"
   eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
-  known_secrets | grep -c BOTKILO-TOKEN-123456; rm -rf "$st" )
-eq "secrets: the sandboxed kilo account store is scanned" "1" "$(ks_bot)"
+  known_secrets | grep -cE 'botkilo-(credential|refresh|history)-1'; rm -rf "$st" )
+eq "secrets: the sandboxed kilo account store and its history are scanned" "3" "$(ks_bot)"
+# a token that kilo refreshed away after it appeared in output is still a known secret
+ks_snap() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts"
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  echo '{"grant":{"key":"old-credential-1","refresh":"old-refresh-1"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  kilo_secret_snapshot
+  echo '{"grant":{"key":"new-credential-1","refresh":"new-refresh-1"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  kilo_secret_snapshot
+  sort "$STATE/kilo-secret-history" | tr '\n' ' '; rm -rf "$st" )
+eq "secrets: a refreshed-away kilo credential stays in the history" "new-credential-1 new-refresh-1 old-credential-1 old-refresh-1 " "$(ks_snap)"
 has "kilo-login CLI wired" "kilo-login) # sign kilo in" "$(cat "$SRC")"
 has "PROTECTED_PATHS intact" 'PROTECTED_PATHS' "$(cat "$T/../config.sh")"
 

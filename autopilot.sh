@@ -143,9 +143,14 @@ SECRET_RE='\b(gh[opusr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|sk-ant-[A-
 CLAUDE_TOKEN_FILE="$STATE/claude-token"
 known_secrets() { # one per line; never logged
   { gh auth token 2>/dev/null; echo
-    for f in "$HOME"/.local/share/{opencode,kilo}/auth.json "$AGENT_ROOT/kilo/data/kilo/auth.json" "$HOME/.claude/.credentials.json"; do
+    for f in "$HOME"/.local/share/{opencode,kilo}/auth.json "$HOME/.claude/.credentials.json"; do
       [[ -f $f ]] && jq -r '.. | strings' "$f" 2>/dev/null
     done
+    # the bot's own kilo account store (file backend): the .cred records hold its credentials,
+    # and the history keeps values a refresh has since replaced
+    [[ -d $AGENT_ROOT/kilo/data/kilo-uts ]] && find "$AGENT_ROOT/kilo/data/kilo-uts" -maxdepth 1 -type f -name '*.cred' -exec jq -r '.grant? | .key?, .refresh?' {} + 2>/dev/null
+    [[ -f $AGENT_ROOT/kilo/data/kilo/auth.json ]] && jq -r '.. | strings' "$AGENT_ROOT/kilo/data/kilo/auth.json" 2>/dev/null
+    [[ -f $STATE/kilo-secret-history ]] && cat "$STATE/kilo-secret-history"
     [[ -f $CLAUDE_TOKEN_FILE ]] && cat "$CLAUDE_TOKEN_FILE"; echo
     [[ -f $NTFY_TOPIC_FILE ]] && head -n 1 "$NTFY_TOPIC_FILE" 2>/dev/null; echo
     [[ -f $NTFY_AUTH_FILE ]] && sed -nE 's/^[Aa]uthorization:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+//p' "$NTFY_AUTH_FILE" 2>/dev/null; echo
@@ -174,6 +179,16 @@ for raw in open(sys.argv[1], errors="replace"):
       fi
     fi
   } | awk 'length($0) >= 12 && !/[@ ]/'
+}
+# Kilo's account store is writable by the agent and Kilo refreshes its tokens: a value can appear
+# in generated output and then be replaced in the store before the publication guard scans it.
+# Keep every value the store has held (state/ is never bound into a sandbox).
+kilo_secret_snapshot() {
+  local d="$AGENT_ROOT/kilo/data/kilo-uts" f="$AGENT_ROOT/kilo/data/kilo/auth.json" out h="$STATE/kilo-secret-history"
+  out=$( { [[ -d $d ]] && find "$d" -maxdepth 1 -type f -name '*.cred' -exec jq -r '.grant? | .key?, .refresh?' {} + 2>/dev/null
+           [[ -f $f ]] && jq -r '.. | strings' "$f" 2>/dev/null; } | awk 'NF && length($0) >= 12 && !/[@ ]/' | sort -u)
+  [[ -n $out ]] || return 0
+  ( umask 077; { cat "$h" 2>/dev/null; printf '%s\n' "$out"; } | awk 'NF && !seen[$0]++' > "$h.new" && mv "$h.new" "$h" )
 }
 secret_in() { # text on stdin; succeeds if it holds a credential (prints the kind, never the value)
   local t; t=$(cat)
@@ -393,27 +408,46 @@ agent_dirs() {
 # data, vibe's key in home/.vibe/.env, Claude's token in state/), so they survive the wipe.
 # agent_config rewrites its own settings just before the sandbox, so those are kept too.
 AGENT_KEEP_FILES=(.vibe/.env .vibe/auth_mechanism.json .vibe/config.toml .gemini/antigravity-cli/settings.json)
+# plain_path <base> <rel>: every component of <base>/<rel> is a real entry, not a symlink, and rel
+# is relative without "..". A sandboxed agent runs as the same user, so it can leave a symlink at a
+# path the host later reads: no-follow checks must cover the parents too.
+plain_path() {
+  local cur=$1 p
+  local -a parts
+  [[ $2 == /* || $2 == *..* ]] && return 1
+  IFS=/ read -r -a parts <<< "$2"
+  for p in "${parts[@]}"; do cur+=/$p; [[ -L $cur ]] && return 1; done
+  return 0
+}
 agent_reset_for_repo() {
-  local ag=$1 repo old mark="$AGENT_ROOT/$1/.last-repo" keep="$AGENT_ROOT/$1/.keep" rel
+  local ag=$1 repo old mark="$AGENT_ROOT/$1/.last-repo" keep="$AGENT_ROOT/$1/.keep" rel left frc
   repo=$(realpath -e "$2" 2>/dev/null || printf '%s' "$2")
   old=$(cat "$mark" 2>/dev/null)
+  mkdir -p -m700 -- "$AHOME" "$ACACHE" || return 1
   # A .keep here means an earlier reset stopped midway: it may hold the only copy of the kept
   # files. Check it before the same-repo shortcut, or an interrupted switch would start the agent
   # with a half-cleared home.
-  [[ -e $keep ]] && { log "  agent reset: $keep is left over from a failed reset; keeping it, not resetting"; return 1; }
-  mkdir -p -m700 -- "$AHOME" "$ACACHE" || return 1
+  if [[ -e $keep ]]; then
+    # An earlier reset stopped midway. If the wipe had finished, the backup is complete: put it
+    # back. Otherwise keep it for a person (renamed, never followed) and start over, so one
+    # interrupted switch cannot block this agent forever.
+    left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null); frc=$?
+    if (( frc == 0 )) && [[ -z $left ]]; then
+      cp -a -- "$keep/." "$AHOME/" && rm -rf -- "$keep" || {
+        log "  agent reset: couldn't restore $keep; keeping it, not resetting"; return 1; }
+    else
+      local stale="$keep.stale-$EPOCHSECONDS"
+      mv -- "$keep" "$stale" || return 1
+      log "  agent reset: an earlier reset stopped midway; its backup is kept at $stale, starting over"
+    fi
+  fi
   [[ $old == "$repo" ]] && return 0
   mkdir -p -m700 "$keep" || return 1
-  local cur p ok parts left
   for rel in "${AGENT_KEEP_FILES[@]}"; do
     # A repo test runs as the same user, so it can leave a symlink at a kept path pointing to a
     # host file the sandbox hides. cp would follow it and the next sandbox would get the bytes.
-    # Walk the path no-follow: preserve only regular files whose every parent is a real directory.
-    [[ $rel == /* || $rel == *..* ]] && continue
-    cur=$AHOME ok=1
-    IFS=/ read -r -a parts <<< "$rel"
-    for p in "${parts[@]}"; do cur+=/$p; [[ -L $cur ]] && { ok=0; break; }; done
-    if (( ! ok )); then log "  agent reset: not preserving $rel: it is (or goes through) a symlink"; continue; fi
+    # plain_path walks it no-follow: only regular files with real directories are preserved.
+    plain_path "$AHOME" "$rel" || { log "  agent reset: not preserving $rel: it is (or goes through) a symlink"; continue; }
     [[ -f $AHOME/$rel ]] || continue
     mkdir -p -- "$keep/$(dirname "$rel")" && cp -p -- "$AHOME/$rel" "$keep/$rel" || {
       log "  agent reset: couldn't preserve $rel; not clearing $AHOME"; rm -rf -- "$keep"; return 1; }
@@ -433,17 +467,24 @@ agent_reset_for_repo() {
 # run (its login and kept config), never its history. Learn mode allows every host, so the real
 # writable data must stay outside that sandbox.
 learn_seed() {
-  local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel
+  local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel f
   mkdir -p -m700 "$ld" "$lh" || return 1
+  # Seed only from paths that are fully real (plain_path): the production agent runs as the same
+  # user and could leave a credential path as a symlink to a host file, which a follow-copy would
+  # then import into a sandbox that allows every host.
   case $ag in
-    opencode) [[ -f $rd/auth.json ]] && cp -pL -- "$rd/auth.json" "$ld/auth.json" ;;
+    opencode) f="$HOME/.local/share/opencode/auth.json"   # the host login: the sandbox cannot write it
+              [[ -f $f ]] && cp -p -- "$f" "$ld/auth.json" ;;
     kilo)     mkdir -p "$ld/kilo" "$ld/kilo-uts"
-              [[ -f $rd/kilo/auth.json ]] && cp -pL -- "$rd/kilo/auth.json" "$ld/kilo/auth.json"
-              [[ -f $rd/kilo-uts/production.keyring.sqlite ]] && cp -pL -- "$rd/kilo-uts/production.keyring.sqlite" "$ld/kilo-uts/" ;;
-    agy)      [[ -d $rd/keyrings ]] && { mkdir -p "$ld/keyrings" && cp -a -- "$rd/keyrings/." "$ld/keyrings/"; } ;;
+              plain_path "$rd" kilo/auth.json && [[ -f $rd/kilo/auth.json ]] && cp -p -- "$rd/kilo/auth.json" "$ld/kilo/auth.json"
+              # the account store is the login: keyring + .cred records together
+              if plain_path "$rd" kilo-uts; then find "$rd/kilo-uts" -maxdepth 1 -type f -exec cp -p -- {} "$ld/kilo-uts/" \;; fi ;;
+    agy)      if plain_path "$rd" keyrings && [[ -d $rd/keyrings ]]; then
+                mkdir -p "$ld/keyrings" && find "$rd/keyrings" -maxdepth 1 -type f -exec cp -p -- {} "$ld/keyrings/" \;
+              fi ;;
   esac
   for rel in "${AGENT_KEEP_FILES[@]}"; do
-    [[ -f $rh/$rel && ! -L $rh/$rel ]] || continue
+    plain_path "$rh" "$rel" && [[ -f $rh/$rel ]] || continue
     mkdir -p -- "$lh/$(dirname "$rel")" && cp -p -- "$rh/$rel" "$lh/$rel" || return 1
   done
   return 0
@@ -721,6 +762,7 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   elif [[ $ag == none ]]; then home="$STATE/scratch/home"; cache="$STATE/scratch/cache"; cfg=$AGENT_CFG; data="$STATE/scratch/data"
   else
     agent_dirs "$ag" || return 1
+    [[ $ag == kilo ]] && kilo_secret_snapshot   # remember credentials a run may refresh away
     if (( AGENT_LEARN )); then
       # Learning allows every host, so it must not hand an agent its real session history or
       # writable production state: a scratch home/cache/data with only the login material copied.
