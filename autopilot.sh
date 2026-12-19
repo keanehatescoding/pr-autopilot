@@ -397,15 +397,16 @@ agent_reset_for_repo() {
   local ag=$1 repo old mark="$AGENT_ROOT/$1/.last-repo" keep="$AGENT_ROOT/$1/.keep" rel
   repo=$(realpath -e "$2" 2>/dev/null || printf '%s' "$2")
   old=$(cat "$mark" 2>/dev/null)
-  [[ $old == "$repo" ]] && return 0
-  # A .keep here means an earlier restore failed: it holds the only copy of the kept files. Never
-  # delete it blindly; fail and let a person recover it.
+  # A .keep here means an earlier reset stopped midway: it may hold the only copy of the kept
+  # files. Check it before the same-repo shortcut, or an interrupted switch would start the agent
+  # with a half-cleared home.
   [[ -e $keep ]] && { log "  agent reset: $keep is left over from a failed reset; keeping it, not resetting"; return 1; }
+  [[ $old == "$repo" ]] && return 0
   mkdir -p -m700 "$keep" || return 1
   for rel in "${AGENT_KEEP_FILES[@]}"; do
     [[ -f $AHOME/$rel ]] || continue
     mkdir -p -- "$keep/$(dirname "$rel")" && cp -p -- "$AHOME/$rel" "$keep/$rel" || {
-      log "  agent reset: couldn't preserve $rel; not clearing $AHOME"; return 1; }
+      log "  agent reset: couldn't preserve $rel; not clearing $AHOME"; rm -rf -- "$keep"; return 1; }
   done
   [[ -d $AHOME || -d $ACACHE ]] && chmod -R u+w -- "$AHOME" "$ACACHE" 2>/dev/null
   find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null
@@ -2843,8 +2844,9 @@ learn_decl() { # <agent>: the config.sh declaration, shell-quoted, or a comment 
 }
 learn_hosts() { # run the selftest behind logging proxies, then print each agent's allowlist
   local a
-  # an interrupt must not leave an allow-everything proxy listening
-  trap learn_proxy_stop EXIT INT TERM
+  # an interrupt must not leave an allow-everything proxy listening, and must actually stop the run
+  trap learn_proxy_stop EXIT
+  trap 'exit 130' INT TERM
   rm -rf "$STATE/egress-learn"
   AGENT_LEARN=1 selftest
   [[ -s $CLAUDE_TOKEN_FILE ]] && AGENT_LEARN=1 probe_usage >/dev/null

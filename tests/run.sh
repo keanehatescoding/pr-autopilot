@@ -838,6 +838,12 @@ if declare -F sandbox_for >/dev/null; then
     printf '%s %s\n' "$(cat "$AGENT_ROOT/kilo/data/kilo/auth.json")" "$(cat "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite")"
     rm -rf "$st" )
   eq "agents: kilo's login survives the wipe and a refresh persists" "TOKEN2 KEYRING" "$(repo_switch_kilo)"
+  # an interrupted reset leaves .keep: even the same repo must fail closed, and the backup stays
+  keep_blocks() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q; echo "$(realpath -e "$repo")" > "$AGENT_ROOT/vibe/.last-repo"
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $([[ -d $AGENT_ROOT/vibe/.keep ]] && echo kept || echo gone)"; rm -rf "$st" )
+  eq "agents: a leftover .keep fails closed and is kept" "1 kept" "$(keep_blocks)"
   # the sign-up 429 is a login reply, not a provider rate limit
   signed_out() ( f=$(mktemp --suffix=.jsonl)
     printf '%s\n' '{"type":"error","error":{"name":"APIError","data":{"message":"Sign up for free to continue and explore 500 other models.","statusCode":429}}}' > "$f"
@@ -1001,7 +1007,7 @@ eq "claude: no run resumes an old session" "0" "$(printf '%s\n%s\n' "$(sed -n '/
 if declare -F agent_proxy_start >/dev/null && command -v tinyproxy >/dev/null && command -v socat >/dev/null; then
   # a changed allowlist restarts that agent's proxy only
   proxy_restart() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; AGENT_PROXY_PORT_BASE=$(( 20000 + RANDOM % 20000 ))
-    trap 'for p in "$st"/*/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$st"' EXIT
+    trap 'for p in "$st"/*/*/*.pid "$st"/*/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$st"' EXIT
     agent_hosts() { case $1 in opencode) echo '^one\.example$' ;; kilo) echo '^two\.example$' ;; esac; }
     agent_proxy_start opencode >/dev/null 2>&1 || { echo start-failed; return 0; }
     agent_proxy_start kilo >/dev/null 2>&1 || { echo start-failed; return 0; }
@@ -1013,7 +1019,7 @@ if declare -F agent_proxy_start >/dev/null && command -v tinyproxy >/dev/null &&
   eq "egress: an allowlist change restarts only that agent's proxy" "opencode=restarted kilo=kept" "$(proxy_restart)"
   # a peer's host, a raw IP and GitHub are refused with 403 (filtered), never 502 (upstream tried)
   peer_refusal() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; port=$(( 20000 + RANDOM % 20000 ))
-    trap 'for p in "$st"/*/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$st"' EXIT
+    trap 'for p in "$st"/*/*/*.pid "$st"/*/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$st"' EXIT
     AGENT_PROXY_PORT_BASE=$port
     agent_hosts() { case $1 in opencode) echo '^allowed\.example$' ;; kilo) echo '^peer\.example$' ;; esac; }
     agent_proxy_start opencode >/dev/null 2>&1 || { echo no-proxy; return 0; }
