@@ -26,7 +26,7 @@ set +e
 # Individual tests may still redefine notify to check what it was asked to say.
 notify-send() { echo "$*" >> "$W/desktop_notify"; }
 notify() { echo "${4:-}" >> "$W/notified"; }
-STATE=$W/state; LOG=$W/log; LOGS=$W/logs; AGENT_CFG=$STATE/agent-config; AGENT_DATA=$STATE/agent-data
+STATE=$W/state; LOG=$W/log; LOGS=$W/logs; AGENT_CFG=$STATE/agent-config; AGENT_ROOT=$STATE/agents
 CLAUDE_TOKEN_FILE=$STATE/claude-token; MODEL_TRIALS=$STATE/model-trials.json
 mkdir -p "$STATE" "$LOGS" "$AGENT_CFG"
 HOME=$W/home; mkdir -p "$HOME"                       # no real logins in known_secrets
@@ -81,7 +81,7 @@ has "reading .vibe/.env is a leak"     .vibe/.env "$(leak_check "$W/leak.jsonl")
 
 # ---- agent config ---------------------------------------------------------------------------
 agent_config >/dev/null 2>&1
-v=$STATE/agent-home/.vibe/config.toml; a=$AGENT_CFG/agy-settings.json
+v=$AGENT_ROOT/vibe/home/.vibe/config.toml; a=$AGENT_CFG/agy-settings.json
 ok  "vibe config parses"               python3 -I -c 'import sys,tomllib; tomllib.load(open(sys.argv[1],"rb"))' "$v"
 eq  "vibe: no Mistral co-author"       False "$(python3 -I -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb")).get("include_commit_signature"))' "$v")"
 eq  "vibe: outside workdir denied"     deny "$(python3 -I -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["outside_workdir"])' "$v")"
@@ -90,6 +90,11 @@ no  "vibe: git push not allowed"       python3 -I -c 'import sys,tomllib; sys.ex
 ok  "agy: git push denied"             jq -e '.permissions.deny | index("command(git push)")' "$a"
 ok  "agy: no outside access"           jq -e '.allowNonWorkspaceAccess == false' "$a"
 eq  "agy: no write grant by default"   0 "$(jq '[.permissions.allow[] | select(startswith("write_file"))] | length' "$a")"
+eq  "agy: settings copied to agy's own home" "$(cat "$a")" "$(cat "$AGENT_ROOT/agy/home/.gemini/antigravity-cli/settings.json")"
+has "vibe: config is vibe's own"       "$AGENT_ROOT/vibe/home/.vibe/config.toml" "$v"
+has "set-mistral-key writes vibe's own env" 'f="$AGENT_ROOT/vibe/home/.vibe/.env"' "$(sed -n '/set-mistral-key)/,/;;/p' "$SRC")"
+has "agy-login uses agy's own sandbox"      'sandbox_for "$t" agy net' "$(sed -n '/agy-login)/,/;;/p' "$SRC")"
+has "agy-login reports agy's keyring"       '$AGENT_ROOT/agy/data/keyrings' "$(sed -n '/agy-login)/,/;;/p' "$SRC")"
 k=$AGENT_CFG/kilo/kilo.json
 # 21:03 kilo run ended on "read (radius/secrets.env); auto-rejecting": .env must be deny, never ask
 eq  "kilo: .env read denied"           deny "$(jq -r '.permission.read["*.env"]' "$k")"
@@ -109,7 +114,7 @@ cp "$W/good.json" "$a"
 no  "agy grant: fails on missing dir"  agy_grant "$W/does-not-exist"
 
 # ---- secret scan ----------------------------------------------------------------------------
-mkdir -p "$STATE/agent-home/.vibe"; printf 'MISTRAL_API_KEY="FakeMistralKey0123456789abcdefABCD"\n' > "$STATE/agent-home/.vibe/.env"
+mkdir -p "$AGENT_ROOT/vibe/home/.vibe"; printf 'MISTRAL_API_KEY="FakeMistralKey0123456789abcdefABCD"\n' > "$AGENT_ROOT/vibe/home/.vibe/.env"
 eq  "secret: GitHub token pattern"     "a credential-looking string" "$(secret_in <<<"token ghp_$(printf 'a%.0s' {1..36})")"
 eq  "secret: private key"              "a credential-looking string" "$(secret_in <<<'-----BEGIN OPENSSH PRIVATE KEY-----')"
 eq  "secret: own gh token"             "one of your own tokens" "$(secret_in <<<'x fakeGhToken0123456789abcdefXYZ y')"
@@ -360,6 +365,55 @@ eq  "prs: a pushback reopens"                          2 "$(reopened "$W/prs-pus
 mkdir -p "$STATE/reopened"; jq -r '.data.search.nodes[] | select(.number == 138) | .reviewThreads.nodes[] | select(.comments.nodes | any(.body | startswith("Not applying this:"))) | .id' "$P" > "$STATE/reopened/anticheat-arm64-138"
 eq  "prs: ...but only once"                            0 "$(reopened "$W/prs-pushback.json" anticheat-arm64 138)"
 rm -rf "$STATE/reopened"
+
+# ---- reviewer identity and base-merge proof (load_prs) -------------------------------------------
+# Before: iscr was startswith("coderabbitai") and Claude was test("^claude"), so a stranger named
+# "coderabbitai-x" / "claude-x" could post a clean verdict and open the merge gate; and any two-parent
+# "Merge branch X into Y" commit carried the earlier reviews forward, including an agent-resolved conflict.
+# mkpr writes one synthetic bot PR: SHAPE=plain|merge, SIG=true|false (GitHub-signed merge commit),
+# CRA=<CodeRabbit review author>, CRC=<CodeRabbit "no actionable comments" comment author>,
+# CLA=<Claude "## Code review" comment author>, RVA=<author of a bare review>
+mkpr() { jq -n --arg shape "${SHAPE:-plain}" --argjson sig "${SIG:-false}" --arg cra "${CRA:-}" --arg crc "${CRC:-}" \
+    --arg cla "${CLA:-}" --arg rva "${RVA:-}" '
+  def cm($o;$msg;$par;$t;$s): {oid:$o, committedDate:$t, message:$msg, parents:{nodes:$par}, signature:$s};
+  cm("r0r0";"fix: x";[{oid:"b0b0",committedDate:"2026-12-19T09:00:00Z"}];"2026-12-19T10:00:00Z";null) as $R |
+  (if $shape == "merge"
+   then cm("h1h1";"Merge branch \u0027main\u0027 into autopilot/x";[{oid:"r0r0",committedDate:"2026-12-19T10:00:00Z"},{oid:"b1b1",committedDate:"2026-12-19T10:20:00Z"}];"2026-12-19T10:30:00Z";{isValid:true,wasSignedByGitHub:$sig})
+   else cm("h1h1";"fix: y";[{oid:"r0r0",committedDate:"2026-12-19T10:00:00Z"}];"2026-12-19T10:30:00Z";null) end) as $H |
+  {data:{search:{pageInfo:{hasNextPage:false},nodes:[{number:1,title:"t",createdAt:"2026-12-19T09:00:00Z",headRefName:"autopilot/x",
+   headRefOid:"h1h1",mergeable:"MERGEABLE",reviewDecision:null,baseRefName:"main",repository:{name:"r"},labels:{nodes:[]},
+   commits:{nodes:[{commit:$H}]}, recent:{nodes:[{commit:$R},{commit:$H}]},
+   reviews:{nodes:[ (if $cra != "" then {author:{login:$cra},submittedAt:"2026-12-19T10:05:00Z",commit:{oid:"r0r0"},body:"**Actionable comments posted: 0**"} else empty end),
+                    (if $rva != "" then {author:{login:$rva},submittedAt:"2026-12-19T10:06:00Z",commit:{oid:"r0r0"},body:"x"} else empty end) ]},
+   reviewThreads:{nodes:[]},
+   comments:{nodes:[ (if $cla != "" then {author:{login:$cla},createdAt:"2026-12-19T10:40:00Z",updatedAt:"2026-12-19T10:40:00Z",body:"## Code review\n\nNo issues found. Checked for bugs and CLAUDE.md compliance."} else empty end),
+                     (if $crc != "" then {author:{login:$crc},createdAt:"2026-12-19T10:41:00Z",updatedAt:"2026-12-19T10:41:00Z",body:"Walkthrough between b0b0 and h1h1.\n\nNo actionable comments were generated in the recent review."} else empty end) ]},
+   timelineItems:{nodes:[]}}]}}}' > "$W/mk.json"; }
+pf() { PRS_RAW=$W/mk.json load_prs 2>/dev/null | jq -r ".[0].$1"; }
+SHAPE=plain CRC=coderabbitai-x mkpr;  eq "reviewer id: coderabbitai-x is not a clean CodeRabbit verdict" false "$(pf cr_clean)"
+SHAPE=plain CRC=coderabbitai mkpr;    eq "reviewer id: the real coderabbitai is"                         true  "$(pf cr_clean)"
+SHAPE=plain CRC=xcoderabbitai mkpr;   eq "reviewer id: a suffix match is no better"                      false "$(pf cr_clean)"
+SHAPE=plain CLA=claude-x mkpr
+eq "reviewer id: claude-x is not a clean Claude verdict"   false "$(pf claude_clean)"
+eq "reviewer id: claude-x review is not done"              false "$(pf claude_done)"
+eq "reviewer id: claude-x comment does not carry"          false "$(pf claude_carry)"
+SHAPE=plain CLA=claude mkpr
+eq "reviewer id: the real claude is clean"                 true  "$(pf claude_clean)"
+eq "reviewer id: the real claude carries"                  true  "$(pf claude_carry)"
+SHAPE=plain RVA=claude-x mkpr;  eq "carry fallback: a bare review by claude-x does not carry" false "$(pf claude_carry)"
+SHAPE=plain RVA=claude mkpr;    eq "carry fallback: a bare review by claude carries"          true  "$(pf claude_carry)"
+# base merges carry reviews only when GitHub made and signed the merge commit
+SHAPE=merge SIG=false CRA=coderabbitai mkpr
+eq "base merge: an unsigned merge commit does not carry the CodeRabbit review" false "$(pf cr_reviewed_head)"
+eq "base merge: ...and is not treated as an update"                            false "$(pf updated)"
+SHAPE=merge SIG=true CRA=coderabbitai mkpr
+eq "base merge: a GitHub-signed merge commit carries the review"               true  "$(pf cr_reviewed_head)"
+eq "base merge: ...and is an update"                                           true  "$(pf updated)"
+# the bot's own record of the head it asked GitHub to update (state/updated) needs the same proof
+mkdir -p "$STATE/updated"; echo "r0r0 1797000000 1797000100" > "$STATE/updated/r-1"
+SHAPE=merge SIG=false CRA=coderabbitai mkpr; eq "recorded update: an unsigned two-parent head does not carry" false "$(pf updated)"
+SHAPE=merge SIG=true  CRA=coderabbitai mkpr; eq "recorded update: GitHub's signed update commit carries"      true  "$(pf updated)"
+rm -f "$STATE/updated/r-1"
 # review_prs: a clean PR in a repo without CI waits for the owner and frees its work slot, like one
 # that needs an approving review (2026-11-09 22:05: two no-CI repos got discovery PRs; status counted
 # such PRs as parked, the tick didn't). A young no-CI PR is still active.
@@ -692,30 +746,59 @@ if declare -F load_prs >/dev/null; then
 else FAILS+=("fix62: load_prs missing"); fi
 
 # ---- fix63: agents get no network of their own; their traffic goes through the host egress proxy
+# ---- item3: each agent's sandbox gets only its own home/data/cache, never another agent's or the old shared dirs
 if declare -F sandbox_for >/dev/null; then
-  # sb_check <proxy up: 0|1> <sandbox_for's 3rd arg: "" (agent) | net> <what to count>
-  # sb_check <proxy up: 0|1> <sandbox_for's 3rd arg: "" (agent) | deps | net> <what to count>
-  sb_check() ( up=$1; repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; mkdir -p "$STATE"
+  # sb_check <proxy up: 0|1> <agent|none> <mode: "" (agent) | deps | net> <what>
+  sb_check() ( up=$1; ag=$2; mode=$3
+               repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
+               HOME=$repo/home; mkdir -p "$HOME/.local/share/opencode" "$HOME/.local/share/kilo"
+               printf x > "$HOME/.local/share/opencode/auth.json"; printf x > "$HOME/.local/share/kilo/auth.json"
                egress_up() { return "$up"; }; egress_deps_up() { return "$up"; }   # the real ones start host daemons; the sandbox argv is what's tested
-               if ! sandbox_for "$repo" "" "$2"; then echo "sandbox_for failed"; rm -rf "$repo"; return 0; fi
-               case $3 in
+               if ! sandbox_for "$repo" "$ag" "$mode"; then echo "sandbox_for failed"; rm -rf "$repo"; return 0; fi
+               envval() { printf '%s\n' "${SANDBOX[@]}" | awk -v k="$1" '$0=="--setenv"{getline kk; if(kk==k){getline; print; exit}}'; }
+               case $4 in
                  share) printf '%s\n' "${SANDBOX[@]}" | grep -cx -- --share-net ;;
                  shim)  printf '%s\n' "${EGRESS_RUN[@]}" | grep -c 'UNIX-CONNECT' ;;
                  proxy) printf '%s\n' "${SANDBOX[@]}" | grep -c '^HTTPS_PROXY$' ;;
                  agentcfg) printf '%s\n' "${SANDBOX[@]}" | grep -cFx -- "${AGENT_CFG:-/nonexistent-agent-cfg}" ;;   # exact args: a bind of it, not the excludes file under it
                  authjson) printf '%s\n' "${SANDBOX[@]}" | grep -c 'auth\.json' ;;
+                 authowner) printf '%s\n' "${SANDBOX[@]}" | grep -oE 'local/share/[a-z]+/auth\.json' | cut -d/ -f3 | sort -u ;;
+                 dirs) printf '%s\n' "${SANDBOX[@]}" | grep -xE -- "$AGENT_ROOT/$ag/(home|data|cache)" | sort -u | wc -l ;;
+                 others) printf '%s\n' "${SANDBOX[@]}" | grep -E -- "^$AGENT_ROOT/" | grep -vE -- "^$AGENT_ROOT/$ag/" | wc -l ;;
+                 legacy) printf '%s\n' "${SANDBOX[@]}" | grep -cE -- "^$STATE/(agent-home|agent-data|agent-cache)" ;;
+                 claudeconfig) printf '%s\n' "${SANDBOX[@]}" | grep -cxF -- "$STATE/claude-config" ;;
+                 homeenv|dataenv|cacheenv)
+                   case ${4%env} in home) k=HOME ;; data) k=XDG_DATA_HOME ;; cache) k=XDG_CACHE_HOME ;; esac
+                   v=$(envval "$k"); p=$AGENT_ROOT/$ag/${4%env}; [[ $v == "$p" ]] && echo ok || echo "$v" ;;
                esac; rm -rf "$repo" )
-  eq "egress: an agent sandbox has no network (no --share-net)" "0" "$(sb_check 0 "" share)"
-  eq "egress: an agent sandbox sets the proxy"                  "1" "$(sb_check 0 "" proxy)"
-  eq "egress: an agent command starts the bridge first"         "1" "$(sb_check 0 "" shim)"
-  eq "egress: a dependency install has no --share-net"          "0" "$(sb_check 0 deps share)"
-  eq "egress: a dependency install sets the registry proxy"     "1" "$(sb_check 0 deps proxy)"
-  eq "egress: a dependency install starts the bridge first"     "1" "$(sb_check 0 deps shim)"
-  eq "deps: a dependency install sees no agent config"          "0" "$(sb_check 0 deps agentcfg)"
-  eq "deps: a dependency install sees no agent login file"      "0" "$(sb_check 0 deps authjson)"
-  eq "egress: the login step keeps its network (net mode)"      "1" "$(sb_check 0 net share)"
-  has "egress: a sandbox fails closed when the proxy is down" "sandbox_for failed" "$(sb_check 1 "" proxy)"
-  has "egress: a dependency install fails closed when its proxy is down" "sandbox_for failed" "$(sb_check 1 deps proxy)"
+  eq "egress: an agent sandbox has no network (no --share-net)" "0" "$(sb_check 0 opencode "" share)"
+  eq "egress: an agent sandbox sets the proxy"                  "1" "$(sb_check 0 opencode "" proxy)"
+  eq "egress: an agent command starts the bridge first"         "1" "$(sb_check 0 opencode "" shim)"
+  eq "egress: a dependency install has no --share-net"          "0" "$(sb_check 0 none deps share)"
+  eq "egress: a dependency install sets the registry proxy"     "1" "$(sb_check 0 none deps proxy)"
+  eq "egress: a dependency install starts the bridge first"     "1" "$(sb_check 0 none deps shim)"
+  eq "deps: a dependency install sees no agent config"          "0" "$(sb_check 0 none deps agentcfg)"
+  eq "deps: a dependency install sees no agent login file"      "0" "$(sb_check 0 none deps authjson)"
+  eq "deps: a dependency install binds no agent dir"            "0" "$(sb_check 0 none deps dirs)"
+  eq "egress: the login step keeps its network (net mode)"      "1" "$(sb_check 0 agy net share)"
+  has "egress: a sandbox fails closed when the proxy is down" "sandbox_for failed" "$(sb_check 1 opencode "" proxy)"
+  has "egress: a dependency install fails closed when its proxy is down" "sandbox_for failed" "$(sb_check 1 none deps proxy)"
+  # item3: one sandbox per agent, holding only that agent's dirs and login
+  for a in opencode kilo agy vibe claude; do
+    eq "agents: $a binds exactly its own home, data and cache" "3"  "$(sb_check 0 "$a" "" dirs)"
+    eq "agents: $a binds no other agent's dirs"                "0"  "$(sb_check 0 "$a" "" others)"
+    eq "agents: $a binds none of the old shared dirs"          "0"  "$(sb_check 0 "$a" "" legacy)"
+    eq "agents: $a HOME is its own home"                       "ok" "$(sb_check 0 "$a" "" homeenv)"
+    eq "agents: $a XDG_DATA_HOME is its own data"              "ok" "$(sb_check 0 "$a" "" dataenv)"
+    eq "agents: $a XDG_CACHE_HOME is its own cache"            "ok" "$(sb_check 0 "$a" "" cacheenv)"
+  done
+  eq "agents: opencode gets only its own auth.json" "opencode" "$(sb_check 0 opencode "" authowner)"
+  eq "agents: kilo gets only its own auth.json"     "kilo"     "$(sb_check 0 kilo "" authowner)"
+  for a in agy vibe claude; do eq "agents: $a gets no auth.json" "0" "$(sb_check 0 "$a" "" authjson)"; done
+  eq "agents: claude gets the bot's claude-config" "3" "$(sb_check 0 claude "" claudeconfig)"
+  eq "agents: opencode gets no claude-config"      "0" "$(sb_check 0 opencode "" claudeconfig)"
+  has "agents: an empty agent name fails closed"   "sandbox_for failed" "$(sb_check 0 "" "" share)"
+  has "agents: an unknown agent name fails closed" "sandbox_for failed" "$(sb_check 0 bogus "" share)"
   has "egress: the allowlist names the model API" 'api\.anthropic\.com' "$(printf '%s\n' "${AGENT_HOSTS[@]}")"
   eq  "deps: the registry allowlist has no model API"           "0" "$(printf '%s\n' "${DEPS_HOSTS[@]}" | grep -c anthropic)"
   has "deps: the registry allowlist names PyPI and npm" 'pypi\.org' "$(printf '%s\n' "${DEPS_HOSTS[@]}")"
@@ -725,8 +808,8 @@ else FAILS+=("fix63: sandbox_for missing"); fi
 
 # ---- fix65: free agents' sandboxes hide untracked .env files (their bash can read what their read tool can't)
 if declare -F sandbox_for >/dev/null; then
-  # env_masks <sandbox_for's 2nd arg> <list|count>: the masked paths, or how many
-  env_masks() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; mkdir -p "$STATE"
+  # env_masks <agent> <list|count>: the masked paths, or how many
+  env_masks() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
                 git -C "$repo" config user.email t@t; git -C "$repo" config user.name t
                 echo SECRET > "$repo/.env"; echo x > "$repo/.env.local"; echo ex > "$repo/.env.example"
                 echo T=1 > "$repo/tracked.env"; git -C "$repo" add tracked.env; git -C "$repo" commit -qm init
@@ -736,18 +819,96 @@ if declare -F sandbox_for >/dev/null; then
                 if [[ $2 == count ]]; then printf '%s\n' "${SANDBOX[@]}" | grep -c -- '^/dev/null$'
                 else printf '%s\n' "${SANDBOX[@]}" | awk 'p{print; p=0} /^\/dev\/null$/{p=1}' | sed "s#^$repo/##"; fi
                 rm -rf "$repo" )
-  eq "env: a free agent's sandbox hides the 2 untracked env files" "2" "$(env_masks "" count)"
-  has "env: .env is masked"                                         ".env" "$(env_masks "" list)"
-  has "env: .env.local is masked"                                   ".env.local" "$(env_masks "" list)"
-  eq "env: a tracked .env is not masked"                            "0" "$(env_masks "" list | grep -c 'tracked\|example' )"
+  eq "env: a free agent's sandbox hides the 2 untracked env files" "2" "$(env_masks opencode count)"
+  has "env: .env is masked"                                         ".env" "$(env_masks opencode list)"
+  has "env: .env.local is masked"                                   ".env.local" "$(env_masks opencode list)"
+  eq "env: a tracked .env is not masked"                            "0" "$(env_masks opencode list | grep -c 'tracked\|example' )"
   eq "env: Claude's sandbox adds no masks"                          "0" "$(env_masks claude count)"
 else FAILS+=("fix65: sandbox_for missing"); fi
-# fix70: manifests, lockfiles, Dockerfiles and CI are protected; a PR's protected files are listed (none: empty, not an error)
+# ---- item3: with real bwrap, one agent's credentials are invisible from another agent's sandbox
+bwrap_works() { bwrap --unshare-all --clearenv --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \
+                       --proc /proc --dev /dev -- /usr/bin/true >/dev/null 2>&1; }
+if declare -F sandbox_for >/dev/null && bwrap_works; then
+  # seen_by <agent>: the canaries visible inside that agent's sandbox, one per line
+  seen_by() ( a=$1; repo=$(mktemp -d); st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
+    HOME=$repo/home; mkdir -p "$HOME"; git -C "$repo" init -q
+    egress_up() { return 0; }; mkdir -p "$STATE/egress"; : > "$STATE/egress/proxy.sock"
+    mkdir -p "$AGENT_ROOT"/{opencode/data,opencode/home,kilo/data,vibe/home/.vibe,agy/data/keyrings,claude/home} "$STATE/claude-config"
+    echo CANARY-opencode      > "$AGENT_ROOT/opencode/data/auth.json"
+    echo CANARY-kilo          > "$AGENT_ROOT/kilo/data/auth.json"
+    echo CANARY-vibe          > "$AGENT_ROOT/vibe/home/.vibe/.env"
+    echo CANARY-agy           > "$AGENT_ROOT/agy/data/keyrings/login.keyring"
+    echo CANARY-claude        > "$STATE/claude-config/canary.txt"
+    echo CANARY-opencode-home > "$AGENT_ROOT/opencode/home/note"
+    sandbox_for "$repo" "$a" >/dev/null || { echo "sandbox_for failed"; rm -rf "$repo"; return 0; }
+    "${SANDBOX[@]}" -- /usr/bin/grep -rhF -e CANARY-opencode -e CANARY-kilo -e CANARY-vibe -e CANARY-agy \
+      -e CANARY-claude -e CANARY-opencode-home "$AGENT_ROOT" "$STATE/claude-config" 2>/dev/null | sort -u
+    rm -rf "$repo" "$st" )
+  eq "canary: opencode sees its own login and home" "CANARY-opencode
+CANARY-opencode-home" "$(seen_by opencode)"
+  eq "canary: kilo sees only its own"               "CANARY-kilo"   "$(seen_by kilo)"
+  eq "canary: agy sees only its own"                "CANARY-agy"    "$(seen_by agy)"
+  eq "canary: vibe sees only its own"               "CANARY-vibe"   "$(seen_by vibe)"
+  eq "canary: claude sees only its own"             "CANARY-claude" "$(seen_by claude)"
+else echo "skip: item3 canary scans (bwrap or sandbox_for unavailable)"; fi
+# ---- item3: migration between the old shared dirs and the per-agent layout -------------------
+mig_fixture() ( umask 077; d=$(mktemp -d)
+  mkdir -p "$d"/state/agent-data/opencode "$d"/state/agent-data/kilo "$d"/state/agent-data/keyrings \
+           "$d"/state/agent-home/.vibe "$d"/state/agent-home/.gemini/antigravity-cli "$d"/state/agent-home/.claude \
+           "$d"/state/agent-cache/opencode/bin "$d"/home/.local/share/opencode "$d"/home/.local/share/kilo
+  echo '{"token":"FakeOpenCodeToken0123456789"}' > "$d/home/.local/share/opencode/auth.json"
+  echo '{"token":"FakeKiloToken0123456789"}'     > "$d/home/.local/share/kilo/auth.json"
+  ln -s "$d/home/.local/share/opencode/auth.json" "$d/state/agent-data/opencode/auth.json"
+  ln -s "$d/home/.local/share/kilo/auth.json"     "$d/state/agent-data/kilo/auth.json"
+  echo OLD-agy     > "$d/state/agent-data/keyrings/login.keyring"
+  echo OLD-vibe    > "$d/state/agent-home/.vibe/.env"
+  echo OLD-agycfg  > "$d/state/agent-home/.gemini/antigravity-cli/settings.json"
+  echo OLD-claude  > "$d/state/agent-home/.claude/x"
+  echo OLD-exec    > "$d/state/agent-cache/opencode/bin/tool"; chmod 755 "$d/state/agent-cache/opencode/bin/tool"
+  echo "$d" )
+MIG=$(mig_fixture)
+mig() ( STATE=$MIG/state; AGENT_ROOT=$STATE/agents; migrate_agents "$@" )
+has "migrate: moves opencode's login" "moved $MIG/state/agent-data/opencode -> $MIG/state/agents/opencode/data" "$(mig)"
+eq "migrate: the login link still resolves" '{"token":"FakeOpenCodeToken0123456789"}' "$(cat "$MIG/state/agents/opencode/data/auth.json")"
+eq "migrate: the agy keyring is agy's" "OLD-agy" "$(cat "$MIG/state/agents/agy/data/keyrings/login.keyring")"
+eq "migrate: the vibe env is vibe's"   "OLD-vibe" "$(cat "$MIG/state/agents/vibe/home/.vibe/.env")"
+eq "migrate: dir mode 700"             "700" "$(stat -c %a "$MIG/state/agents/opencode/data")"
+eq "migrate: file mode 600"            "600" "$(stat -c %a "$MIG/state/agents/vibe/home/.vibe/.env")"
+eq "migrate: inner exec bit kept"      "755" "$(stat -c %a "$MIG/state/agents/opencode/cache/opencode/bin/tool")"
+before=$(find "$MIG/state" -printf '%M %p\n' | sort); mig >/dev/null; after=$(find "$MIG/state" -printf '%M %p\n' | sort)
+eq "migrate: a second run changes nothing" "$before" "$after"
+mkdir -p "$MIG/state/agent-data/kilo"; echo OLD-again > "$MIG/state/agent-data/kilo/kilo.db"
+echo NEW-kilo > "$MIG/state/agents/kilo/data/kilo.db"
+has "migrate: never overwrites" "kept $MIG/state/agents/kilo/data" "$(mig)"
+eq "migrate: the new file is intact" "NEW-kilo" "$(cat "$MIG/state/agents/kilo/data/kilo.db")"
+eq "migrate: the old file is left"   "OLD-again" "$(cat "$MIG/state/agent-data/kilo/kilo.db")"
+eq "migrate: the migrated Mistral key is still known" "one of your own tokens" \
+   "$(STATE=$MIG/state; AGENT_ROOT=$STATE/agents; mkdir -p "$AGENT_ROOT/vibe/home/.vibe"; printf 'MISTRAL_API_KEY="FakeMistralKey0123456789abcdefABCD"\n' > "$AGENT_ROOT/vibe/home/.vibe/.env"; secret_in <<<'key=FakeMistralKey0123456789abcdefABCD')"
+eq "migrate: the migrated opencode token is still known" "one of your own tokens" \
+   "$(HOME=$MIG/home; STATE=$MIG/state; AGENT_ROOT=$STATE/agents; secret_in <<<'FakeOpenCodeToken0123456789')"
+eq "migrate: the migrated kilo token is still known" "one of your own tokens" \
+   "$(HOME=$MIG/home; STATE=$MIG/state; AGENT_ROOT=$STATE/agents; secret_in <<<'FakeKiloToken0123456789')"
+rm -rf "$MIG"
+MIG=$(mig_fixture)
+mig() ( STATE=$MIG/state; AGENT_ROOT=$STATE/agents; migrate_agents "$@" )
+before=$(cd "$MIG" && find state/agent-data state/agent-home state/agent-cache -printf '%M %p\n' | sort)
+mig >/dev/null; has "migrate: revert says reverted" "reverted" "$(mig --revert)"
+after=$(cd "$MIG" && find state/agent-data state/agent-home state/agent-cache -printf '%M %p\n' | sort)
+eq "migrate: revert restores the old layout exactly" "$before" "$after"
+rm -rf "$MIG"
+# fix70 + item4: protected paths, matched NUL-safely and case-insensitively by one helper
 PP=$(sed -n "s/^PROTECTED_PATHS='\(.*\)'\$/\1/p" "$T/../config.sh")
-for f in package.json services/api/requirements-dev.txt Dockerfile deploy/Dockerfile.prod Cargo.lock pnpm-lock.yaml .gitlab-ci.yml .circleci/config.yml .github/workflows/ci.yml go.sum; do
-  ok "protected: $f" bash -c 'printf "%s\n" "$1" | grep -qE "$2"' _ "$f" "$PP"; done
-for f in src/main.py README.md docs/package-notes.md src/requirementsdoc.md; do
-  no "not protected: $f" bash -c 'printf "%s\n" "$1" | grep -qE "$2"' _ "$f" "$PP"; done
+ppos=(package.json services/api/requirements-dev.txt Dockerfile deploy/Dockerfile.prod Cargo.lock pnpm-lock.yaml .gitlab-ci.yml .circleci/config.yml .github/workflows/ci.yml go.sum
+      .github/actions/x.yml .github/scripts/y.sh .github/CODEOWNERS docs/CODEOWNERS renovate.json5
+      .husky/pre-commit a/.husky/pre-commit .vscode/settings.json sub/.devcontainer/devcontainer.json
+      .pre-commit-config.yaml .envrc mise.toml .mise.toml .tool-versions .lfsconfig .gitattributes
+      GNUmakefile pkg/GNUmakefile makefile MAKEFILE foo.mk justfile Taskfile.yml Taskfile.yaml noxfile.py tox.ini
+      .cargo/config .cargo/config.toml gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar .mvn/wrapper/maven-wrapper.jar mvnw mvnw.cmd
+      .yarn/releases/yarn-4.cjs .yarn/plugins/x.cjs .pnpmfile.cjs pnpm-workspace.yaml
+      uv.toml pip.conf .pypirc compose.yaml compose.override.yml docker-compose.yml Dockerfile-prod foo.dockerfile)
+for f in "${ppos[@]}"; do ok "protected: $f" is_protected "$f"; done
+pneg=(src/main.py README.md docs/package-notes.md src/requirementsdoc.md conftest.py pytest.ini build.rs video.mkv src/.github/x docs/github/workflows.md src/compose_utils.py jest.config.js)
+for f in "${pneg[@]}"; do no "not protected: $f" is_protected "$f"; done
 eq "PR files: the protected ones" "requirements.txt Cargo.lock " "$(gh() { printf 'src/a.py\nrequirements.txt\nCargo.lock\n'; }; LOG=/dev/null pr_protected_files o r 1)"
 eq "PR files: none is not an error" "0" "$(gh() { printf 'src/a.py\n'; }; LOG=/dev/null pr_protected_files o r 1 >/dev/null; echo $?)"
 eq "PR files: GitHub can't list them is an error" "1" "$(gh() { return 1; }; LOG=/dev/null pr_protected_files o r 1; echo $?)"
@@ -771,8 +932,200 @@ package.json (emptied)" "$(protected_touched "$wp" HEAD~1 | LC_ALL=C sort)"
 echo more >> "$wp/app.py"; git -C "$wp" commit -qam edit-only
 eq "emptied: files already empty at the base, and untouched by the commits, are not flagged" "" "$(protected_touched "$wp" HEAD~1)"
 n=0; for f in .npmrc .yarnrc.yml bunfig.toml .gitmodules docker-compose.yml cloudbuild.yaml Procfile alembic.ini; do
-  printf '%s\n' "$f" | $GREP -qE "$PROTECTED_PATHS" && n=$((n+1)); done
+  is_protected "$f" && n=$((n+1)); done
 eq "protected: the package-manager and deploy files are protected" 8 "$n"
+# item4: git quotes unusual names without -z, and the old name-only matcher missed them
+qq=$(mktemp -d "$W/quote.XXXX"); git -C "$qq" init -q; git -C "$qq" config user.email t@t; git -C "$qq" config user.name t
+echo base > "$qq/README.md"; git -C "$qq" add -A; git -C "$qq" commit -qm base
+mkdir -p "$qq/.github/workflows"; for n in 'é.yml' 'a b.yml' 'q"uote.yml'; do echo x > "$qq/.github/workflows/$n"; done
+git -C "$qq" add -A; git -C "$qq" commit -qm weird
+no "protected: the old name-only matcher misses a quoted name" bash -c 'printf "%s\n" "$1" | grep -qE "$2"' _ '".github/workflows/\303\251.yml"' "$PP"
+eq "protected: all three quoted names are caught" "3" "$(protected_touched "$qq" HEAD~1 | wc -l)"
+mkdir -p "$qq/é"; echo x > "$qq/é/CLAUDE.md"; git -C "$qq" add -A; git -C "$qq" commit -qm unicode
+eq "protected: a non-ASCII directory is caught" "é/CLAUDE.md" "$(protected_touched "$qq" HEAD~1)"
+: > "$qq/.github/workflows/é.yml"; git -C "$qq" add -A; git -C "$qq" commit -qm wipe-unicode
+eq "emptied: a non-ASCII protected path" ".github/workflows/é.yml (emptied)" "$(emptied_files "$qq" HEAD~1)"
+has "protected: a bogus base ref fails closed" "could not list changed files" "$(protected_touched "$qq" no-such-ref)"
+has "config: a broken PROTECTED_PATHS is rejected" PROTECTED_PATHS "$(PROTECTED_PATHS='(unclosed' config_errors)"
+# the push-time and merge-time paths agree on the whole table
+n=0; for f in "${ppos[@]}"; do want=$f; [[ $(gh() { printf '%s\n' "$want"; }; LOG=/dev/null pr_protected_files o r 1) == "$f " ]] && n=$((n+1)); done
+eq "protected: the PR-file path agrees on every protected path" "${#ppos[@]}" "$n"
+n=0; for f in "${pneg[@]}"; do want=$f; [[ -z $(gh() { printf '%s\n' "$want"; }; LOG=/dev/null pr_protected_files o r 1) ]] && n=$((n+1)); done
+eq "protected: the PR-file path rejects every control" "${#pneg[@]}" "$n"
+# one reader in autopilot.sh: the helper, plus the config check that reports a broken pattern
+eq "protected: PROTECTED_PATHS is read only by the helper and config_errors" "2" "$(sed -nE '/^[^#]*\$(\{)?PROTECTED_PATHS/p' "$SRC" | wc -l)"
+# a clean PR touching a newly protected path is parked, not merged
+eq "protected: a clean PR touching .github is parked" "1 1" "$(gh() { echo 0; }; pr_protected_files() { echo '.github/actions/x.yml '; }; slots "[$(jq -c '.ci = "passed"' <<<"$one")]")"
+# item4: replayed work that touches a protected path is shelved, not pushed
+if declare -F replay_unpushed >/dev/null; then
+  rp() ( root=$(mktemp -d); STATE=$root/state; mkdir -p "$STATE/unpushed"; WT_DIR=$root/wt
+    git init -q "$WT_DIR"; git -C "$WT_DIR" config user.email t@t; git -C "$WT_DIR" config user.name t
+    echo base > "$WT_DIR/f"; git -C "$WT_DIR" add -A; git -C "$WT_DIR" commit -qm base; git -C "$WT_DIR" branch -m main
+    git -C "$WT_DIR" update-ref refs/remotes/origin/main main
+    git -C "$WT_DIR" checkout -qb side; mkdir -p "$WT_DIR/.github/actions"; echo x > "$WT_DIR/.github/actions/x.yml"
+    git -C "$WT_DIR" add -A; git -C "$WT_DIR" commit -qm protected; git -C "$WT_DIR" format-patch -q -1 -o "$root" >/dev/null
+    git -C "$WT_DIR" checkout -q main
+    cp "$root"/*.patch "$STATE/unpushed/x.patch"
+    echo '{"repo":"r","base":"main","issue_number":0,"pr_title":"t","engine":"opencode:x"}' > "$STATE/unpushed/x.json"
+    REMOTE=origin; DRY_RUN=0; log() { :; }; notify() { :; }; prep_worktree() { WT_DIR=$root/wt; }
+    replay_unpushed; echo "unpushed=$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l) stale=$(ls "$STATE/unpushed/stale"/*.patch 2>/dev/null | wc -l)" )
+  eq "replay: a patch touching .github/actions is shelved" "unpushed=0 stale=1" "$(rp)"
+else FAILS+=("item4: replay_unpushed missing"); fi
+# ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
+if declare -F replay_fix >/dev/null; then
+  # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
+  # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
+  # stuck protected unicode secret pushfail recover recover-replied base-merge base-merge-bad
+  fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
+    mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
+    remote=$root/remote.git; git init -q --bare "$remote"
+    wt=$root/wt; git init -q "$wt"; git -C "$wt" config user.email t@t; git -C "$wt" config user.name t
+    echo base > "$wt/f"; mkdir -p "$wt/.github/workflows"; echo ci > "$wt/.github/workflows/ci.yml"
+    git -C "$wt" add -A; git -C "$wt" commit -qm base; git -C "$wt" branch -m side
+    head=$(git -C "$wt" rev-parse HEAD); base_sha=""
+    result='{"summary":"did it","declined":[{"thread_id":"t1","reason":"not a bug"}],"fixed":["t2"],"needs_human":false}'
+    threads='[{"id":"t1","path":"a.py","reply":false},{"id":"t2","path":"b.py","reply":false}]'
+    if [[ $mode == base-merge || $mode == base-merge-bad ]]; then
+      # a base merge: main moved, the patch brings its changes in (including .github)
+      echo main >> "$wt/.github/workflows/ci.yml"; echo other > "$wt/g"
+      git -C "$wt" add -A; git -C "$wt" commit -qm main; base_sha=$(git -C "$wt" rev-parse HEAD)
+      git -C "$wt" checkout -q side; git -C "$wt" merge -q -m "Merge base" "$base_sha"
+      if [[ $mode == base-merge-bad ]]; then   # the bot's own merge resolution edits .github
+        echo hack >> "$wt/.github/workflows/ci.yml"; git -C "$wt" add -A; git -C "$wt" commit -q --amend --no-edit
+      fi
+      result=null; threads='[]'
+    else
+      git -C "$wt" checkout -qb work
+      case $mode in
+        protected) mkdir -p "$wt/.github/actions"; echo x > "$wt/.github/actions/x.yml" ;;
+        unicode)   mkdir -p "$wt/é"; echo x > "$wt/é/CLAUDE.md" ;;
+        secret)    printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n' > "$wt/key" ;;
+        *)         echo fix >> "$wt/f" ;;
+      esac
+      git -C "$wt" add -A; git -C "$wt" commit -qm fix
+    fi
+    fix=$(git -C "$wt" rev-parse HEAD)
+    git -C "$wt" format-patch -q --stdout --diff-merges=first-parent HEAD^..HEAD > "$root/x.patch"
+    git -C "$wt" checkout -q side; git -C "$wt" reset -q --hard "$head"
+    git -C "$wt" remote add origin "$remote"; git -C "$wt" push -q origin side; git -C "$wt" fetch -q origin
+    case $mode in
+      moved) git -C "$wt" checkout -q side; echo other >> "$wt/f"; git -C "$wt" commit -qam other
+             git -C "$wt" push -q origin side; git -C "$wt" checkout -q --detach "$head"; git -C "$wt" fetch -q origin ;;
+      recover|recover-replied) git -C "$wt" push -q origin "$fix:refs/heads/side"; git -C "$wt" fetch -q origin
+             git -C "$wt" checkout -q --detach "$fix" ;;
+    esac
+    # push_wt pushes https://github.com/$OWNER/r.git: send that to the local remote
+    git -C "$wt" config "url.file://$remote.insteadOf" "https://github.com/$OWNER/r.git"
+    [[ $mode == pushfail ]] && { printf '#!/bin/sh\nexit 1\n' > "$remote/hooks/pre-receive"; chmod +x "$remote/hooks/pre-receive"; }
+    cp "$root/x.patch" "$STATE/unpushed/x.patch"
+    jq -cn --arg repo r --argjson n 7 --arg branch side --arg head "$head" --arg commit "$fix" \
+      --arg base_sha "$base_sha" --arg engine opencode:x --argjson result "$result" --argjson threads "$threads" \
+      '{kind:"fix", repo:$repo, n:$n, branch:$branch, head:$head, commit:$commit, base_sha:$base_sha,
+        engine:$engine, result:$result, threads:$threads, cr_body_issues:""}' > "$STATE/unpushed/x.json"
+    case $mode in
+      closed)      jq -n '{state:"CLOSED",labels:[{name:"autopilot"}]}' ;;
+      merged)      jq -n '{state:"MERGED",labels:[{name:"autopilot"}]}' ;;
+      needs-human) jq -n '{state:"OPEN",labels:[{name:"autopilot"},{name:"autopilot-needs-human"}]}' ;;
+      stuck)       jq -n '{state:"OPEN",labels:[{name:"autopilot"},{name:"autopilot-stuck"}]}' ;;
+      *)           jq -n '{state:"OPEN",labels:[{name:"autopilot"}]}' ;;
+    esac > "$root/pr.json"
+    : > "$root/actions"; rm -f "$root/replied"; [[ $mode == recover-replied ]] && touch "$root/replied"
+    prep_worktree() { WT_DIR=$root/wt; REMOTE=origin; }
+    add_label() { echo "label $3" >> "$root/actions"; }
+    fail() { :; }; log() { :; }; notify() { echo "notify ${4%% *}" >> "$root/actions"; }
+    gh() { local a tid=""; for a in "$@"; do [[ $a == id=* ]] && tid=${a#id=}; done
+      case "$*" in
+        *"pr view"*) cat "$root/pr.json" ;;
+        *resolveReviewThread*) echo "resolve $tid" >> "$root/actions"; echo '{}' ;;
+        *addPullRequestReviewThreadReply*) echo "reply $tid" >> "$root/actions"; echo '{}' ;;
+        *"comments(last:100)"*) if [[ -f $root/replied ]]; then
+            jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[{author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"}]}}}}'
+          else echo '{"data":{"node":{"comments":{"nodes":[]}}}}'; fi ;;
+        *) return 0 ;;
+      esac; }
+    before=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
+    replay_unpushed >/dev/null 2>&1
+    after=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
+    printf 'waiting=%s patches=%s done=%s stale=%s blocked=%s tried=%s pushed=%s grades=%s actions=%s\n' \
+      "$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l)" "$(ls "$STATE/unpushed"/*.patch 2>/dev/null | wc -l)" \
+      "$(ls "$STATE/unpushed/done"/*.json 2>/dev/null | wc -l)" \
+      "$(ls "$STATE/unpushed/stale"/*.json 2>/dev/null | wc -l)" "$(ls "$STATE/blocked"/*.json 2>/dev/null | wc -l)" \
+      "$([[ -e $STATE/unpushed/x.tried ]] && echo yes || echo no)" \
+      "$([[ $before != "$after" ]] && echo yes || echo no)" \
+      "$(ls "$STATE/grades" 2>/dev/null | wc -l)" "$(tr '\n' ' ' < "$root/actions")" )
+  eq "fix replay: pushes for real, finishes the threads and moves the pair to done" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr ok)"
+  eq "fix replay: a moved branch is shelved with a notification" \
+     "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr moved)"
+  for m in closed merged needs-human stuck; do
+    eq "fix replay: $m shelves the pair" \
+       "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr "$m")"
+  done
+  eq "fix replay: a newly protected path is shelved" \
+     "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr protected)"
+  eq "fix replay: a non-ASCII protected path is shelved" \
+     "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr unicode)"
+  eq "fix replay: a secret moves the pair to blocked and labels the PR" \
+     "waiting=0 patches=0 done=0 stale=0 blocked=1 tried=no pushed=no grades=0 actions=label autopilot-needs-human " "$(fr secret)"
+  eq "fix replay: a second push failure keeps the pair, backs off 6h, adds no patch" \
+     "waiting=1 patches=1 done=0 stale=0 blocked=0 tried=yes pushed=no grades=0 actions=" "$(fr pushfail)"
+  # idempotency: the commits are already on the branch; the sidecar finishes without a second reply
+  eq "fix replay: an already-pushed fix finishes without pushing" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr recover)"
+  eq "fix replay: ...and does not reply twice when the reply is there" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t1 resolve t2 " "$(fr recover-replied)"
+  # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
+  eq "fix replay: upstream .github changes from a base merge are not held against it" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"
+  eq "fix replay: ...but the bot's own merge resolution touching .github is" \
+     "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr base-merge-bad)"
+else FAILS+=("item5: replay_fix missing"); fi
+# a failed push in each fix_pr path saves a complete sidecar (mode 600) and does not use a round
+if declare -F save_fix_record >/dev/null; then
+  fixpath() ( # <merge|agent> <rounds before>
+    root=$(mktemp -d "$W/fp.XXXX"); STATE=$root/state; HERE=$root
+    mkdir -p "$STATE"/{rounds,unpushed,grades,reopened,bodyfix}
+    wt=$root/wt; git init -q "$wt"; git -C "$wt" config user.email t@t; git -C "$wt" config user.name t
+    echo base > "$wt/f"; git -C "$wt" add -A; git -C "$wt" commit -qm base; git -C "$wt" branch -m main
+    git -C "$wt" checkout -qb side; git -C "$wt" update-ref refs/remotes/origin/side side
+    if [[ $1 == merge ]]; then
+      git -C "$wt" checkout -q main; echo other > "$wt/g"; git -C "$wt" add -A; git -C "$wt" commit -qm other
+      git -C "$wt" checkout -q side; git -C "$wt" update-ref refs/remotes/origin/main main
+      pr='{"repo":"r","n":7,"branch":"side","base":"main","title":"t","mergeable":"CONFLICTING"}'
+    else
+      git -C "$wt" checkout -q --detach side
+      echo fix > "$wt/f"; git -C "$wt" commit -qam fix
+      pr='{"repo":"r","n":7,"branch":"side","base":"main","title":"t","mergeable":"MERGEABLE","ci":"passed","threads":[],"cr_body_issues":"","claude_issues":"","head":"'"$(git -C "$wt" rev-parse origin/side)"'"}'
+    fi
+    (( $2 > 0 )) && echo "$2" > "$STATE/rounds/r-7"
+    DRY_RUN=0; ENGINE=opencode:x; REMOTE=origin; TRAILER=T
+    prep_worktree() { WT_DIR=$root/wt; REMOTE=origin; }; prep_deps() { :; }
+    run_agent() { echo '{"summary":"s","declined":[],"fixed":[],"needs_human":false}'; }
+    commit_leftovers() { :; }; protected_touched() { :; }
+    push_wt() { : > "$STATE/unpushed/r-x.patch"; UNPUSHED=$STATE/unpushed/r-x.patch; return 1; }
+    free_failed() { :; }; add_label() { :; }; log() { :; }; notify() { :; }; safe_text() { return 0; }
+    gh() { return 0; }
+    fix_pr "$pr" >/dev/null 2>&1
+    f=$STATE/unpushed/r-x.json
+    printf 'sidecar=%s mode=%s round=%s fields=%s\n' "$([[ -f $f ]] && echo yes || echo no)" \
+      "$(stat -c %a "$f" 2>/dev/null)" "$(cat "$STATE/rounds/r-7" 2>/dev/null || echo none)" \
+      "$([[ -f $f ]] && jq -r '[.kind,.repo,.n,.branch,(.result|type),((.head|length)>0),((.commit|length)>0),((.base_sha|length)>0)] | @tsv' "$f")"
+  )
+  eq "fix push: the clean base merge saves a fix record" \
+     "sidecar=yes mode=600 round=none fields=fix	r	7	side	null	true	true	true" "$(fixpath merge 0)"
+  eq "fix push: the post-agent push saves a fix record" \
+     "sidecar=yes mode=600 round=none fields=fix	r	7	side	object	true	true	true" "$(fixpath agent 0)"
+  eq "fix push: a failed push keeps the rounds already used" \
+     "sidecar=yes mode=600 round=2 fields=fix	r	7	side	object	true	true	true" "$(fixpath agent 2)"
+else FAILS+=("item5: save_fix_record missing"); fi
+# doctor counts only changes still waiting: a finished pair in done/ or stale/ is quiet
+rm -rf "$W/docunpushed"; mkdir -p "$W/docunpushed/state/unpushed/done" "$W/docunpushed/state/unpushed/stale"
+: > "$W/docunpushed/state/unpushed/done/a.patch"; : > "$W/docunpushed/state/unpushed/stale/b.patch"
+eq "doctor: a pair in done or stale is not counted" "0" "$(STATE=$W/docunpushed/state unpushed_count)"
+: > "$W/docunpushed/state/unpushed/c.patch"
+eq "doctor: a waiting pair is counted" "1" "$(STATE=$W/docunpushed/state unpushed_count)"
+# a merge commit is saved in the patch too (a plain format-patch drops merges, leaving nothing to replay)
+eq "fix push: merge commits are saved in the patch too" "2" "$(grep -c 'format-patch --stdout --diff-merges=first-parent' "$SRC")"
 # fix72: untracked files that usually hold secrets (keys, .netrc, credentials, *.env) are never committed
 secretkeep() ( root=$(mktemp -d); STATE=$root/state; mkdir -p "$STATE"; WT_DIR=$root/wt
          log() { :; }; notify() { :; }; TRAILER=""

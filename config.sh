@@ -63,6 +63,8 @@ AGENT_HOSTS=(
   '^api\.kilo\.ai$'
   '^ai-gateway\.kilo\.ai$'
   '^daily-cloudcode-pa\.googleapis\.com$'   # agy (Google's Antigravity CLI): its model API; found by tracing agy models
+  '^www\.googleapis\.com$'                      # agy: account eligibility userinfo check at startup; blocked as "Filtered" in the egress log on 1.6.0
+  '^oauth2\.googleapis\.com$'                   # agy: OAuth token refresh (/token in the 1.6.0 binary); needed once the access token ages out
   '^api\.mistral\.ai$'                      # vibe (Mistral's CLI): its model API; found by tracing vibe, tested through the proxy
   '^github\.com$'
   '^api\.github\.com$'
@@ -95,7 +97,7 @@ FREE_EXTRA_BASH=(cat grep rg sed sort uniq cut tr diff "git --no-pager diff" "gi
 # Manifests, lockfiles, package-manager config, deploy files, Dockerfiles and CI: a clean PR that changes
 # them waits for you (never auto-merged).
 # .githooks/: hooks run on YOUR machine when you commit/push in your own clone after a merge.
-PROTECTED_PATHS='(^|/)(CLAUDE\.md|AGENTS\.md|\.mcp\.json|opencode\.jsonc?|kilo\.jsonc?)$|^\.(github/workflows|githooks|claude|opencode|kilo|kilocode)/|(^|/)(package\.json|pyproject\.toml|setup\.py|setup\.cfg|Cargo\.toml|go\.mod|Pipfile|Gemfile|composer\.json|pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|gradle\.properties|requirements[^/]*\.txt|Makefile|CMakeLists\.txt)$|(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|uv\.lock|poetry\.lock|Pipfile\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$|(^|/)(Dockerfile|Dockerfile\.[^/]*|Containerfile[^/]*)$|(^|/)(\.npmrc|\.yarnrc(\.yml)?|bunfig\.toml|\.gitmodules|docker-compose[^/]*\.ya?ml|cloudbuild\.yaml|Procfile|alembic\.ini)$|^\.circleci/|(^|/)(\.gitlab-ci\.yml|azure-pipelines\.yml|Jenkinsfile|\.travis\.yml)$'
+PROTECTED_PATHS='^\.(github|githooks|claude|opencode|kilo|kilocode)/|(^|/)(CLAUDE\.md|AGENTS\.md|\.mcp\.json|opencode\.jsonc?|kilo\.jsonc?|CODEOWNERS)$|(^|/)(package\.json|pyproject\.toml|setup\.py|setup\.cfg|Cargo\.toml|go\.mod|Pipfile|Gemfile|composer\.json|pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|gradle\.properties|requirements[^/]*\.txt|Makefile|GNUmakefile|CMakeLists\.txt|justfile|Taskfile\.ya?ml|noxfile\.py|tox\.ini|pnpm-workspace\.yaml)$|(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|uv\.lock|poetry\.lock|Pipfile\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$|(^|/)(Dockerfile[^/]*|Containerfile[^/]*|[^/]*\.dockerfile)$|(^|/)(\.npmrc|\.yarnrc(\.yml)?|bunfig\.toml|\.gitmodules|docker-compose[^/]*\.ya?ml|compose[^/]*\.ya?ml|cloudbuild\.yaml|Procfile|alembic\.ini|renovate\.json5?|\.pre-commit-config\.yaml|\.envrc|mise\.toml|\.mise\.toml|\.tool-versions|\.lfsconfig|\.gitattributes|uv\.toml|pip\.conf|\.pypirc|\.pnpmfile\.cjs)$|(^|/)[^/]*\.mk$|(^|/)(gradlew[^/]*|mvnw[^/]*)$|(^|/)gradle/wrapper/|(^|/)\.mvn/|(^|/)\.yarn/(releases|plugins)/|(^|/)\.cargo/config(\.toml)?$|(^|/)\.(husky|vscode|devcontainer)/|^\.circleci/|(^|/)(\.gitlab-ci\.yml|azure-pipelines\.yml|Jenkinsfile|\.travis\.yml)$'
 
 # ---- Notifications --------------------------------------------------------
 # Desktop pop-ups (notify-send) on errors, crashed ticks and PRs handed to you

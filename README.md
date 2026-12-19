@@ -8,7 +8,7 @@ Runs every 20 min (systemd user timer). Each tick:
      *after that commit* says "No issues found. Checked for bugs and CLAUDE.md compliance." (required where the
      `claude-review` check runs; see `REQUIRE_CLAUDE_REVIEW`), and there are no open threads or conflicts.
    - **Behind its base?** Before merging, the bot has GitHub merge the base into the branch ("Update branch",
-     free). CI must pass again on that commit; the review verdicts carry over (it only adds already-merged code).
+     free). CI must pass again on that commit; the review verdicts carry over only when that merge commit is one GitHub itself made and signed (it only adds already-merged code). Any other merge (yours, or an agent's conflict resolution) gets a fresh review. CodeRabbit and Claude verdicts count only from the exact logins `coderabbitai` and `claude`.
    - **No CI checks at all** (after 30 min) never counts as passed: a PR that is otherwise clean is labelled
      `autopilot-ready` and you get a notification to merge it yourself.
    - Claude review findings are fed to the fix run just like CodeRabbit comments.

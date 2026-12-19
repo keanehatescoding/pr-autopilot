@@ -6,7 +6,7 @@
 # Design rule: everything that is just waiting/checking is plain shell + gh (free).
 # Claude is only started when there is real work AND the plan has room (it is also used interactively).
 #
-# Usage: autopilot.sh [tick|status|doctor|version|models|trial|usage|selftest|notify-test|set-claude-token|agy-login|set-mistral-key]      DRY_RUN=1 autopilot.sh tick
+# Usage: autopilot.sh [tick|status|doctor|version|models|trial|usage|selftest|notify-test|set-claude-token|agy-login|set-mistral-key|migrate-agents]      DRY_RUN=1 autopilot.sh tick
 set -uo pipefail
 # State and transcripts contain full tool output from private repos: never create them
 # world-readable, even when the invoking shell has a permissive umask (push_wt/park_pr only
@@ -150,7 +150,7 @@ known_secrets() { # one per line; never logged
     [[ -f $NTFY_TOPIC_FILE ]] && head -n 1 "$NTFY_TOPIC_FILE" 2>/dev/null; echo
     [[ -f $NTFY_AUTH_FILE ]] && sed -nE 's/^[Aa]uthorization:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+//p' "$NTFY_AUTH_FILE" 2>/dev/null; echo
     # the bot's own Mistral key: sandboxed agents can read it, and it has no prefix SECRET_RE knows
-    if [[ -f $STATE/agent-home/.vibe/.env ]]; then
+    if [[ -f $AGENT_ROOT/vibe/home/.vibe/.env ]]; then
       if command -v python3 >/dev/null; then
         python3 -c '
 import sys
@@ -168,9 +168,9 @@ for raw in open(sys.argv[1], errors="replace"):
         val = val.split("#", 1)[0].rstrip()
     if val:
         print(val)
-' "$STATE/agent-home/.vibe/.env" 2>/dev/null
+' "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null
       else
-        sed -nE "s/^[A-Za-z_]+=[\"']?([^\"']*)[\"']?\r?$/\1/p" "$STATE/agent-home/.vibe/.env"
+        sed -nE "s/^[A-Za-z_]+=[\"']?([^\"']*)[\"']?\r?$/\1/p" "$AGENT_ROOT/vibe/home/.vibe/.env"
       fi
     fi
   } | awk 'length($0) >= 12 && !/[@ ]/'
@@ -367,7 +367,19 @@ discovery_fields() {
 # opencode and kilo run with a bot-only config dir (XDG_CONFIG_HOME), so your own configs,
 # plugins and MCP servers are never loaded. Permissions are deny-by-default and mirror
 # ALLOWED_TOOLS; gh, git push, web access and files outside the worktree are denied.
-AGENT_CFG="$STATE/agent-config"; AGENT_DATA="$STATE/agent-data"
+AGENT_CFG="$STATE/agent-config"   # shared, read-only in the sandbox: holds no secrets
+AGENT_ROOT="$STATE/agents"
+AGENT_NAMES=(opencode kilo agy vibe claude)
+AHOME= ADATA= ACACHE=   # set by agent_dirs
+# agent_dirs <agent>: set AHOME/ADATA/ACACHE for one agent. An empty or unknown name fails closed:
+# a sandbox must never fall back to a shared directory that holds every agent's logins.
+agent_dirs() {
+  case ${1:-} in
+    opencode|kilo|agy|vibe|claude) ;;
+    *) AHOME= ADATA= ACACHE=; return 1 ;;
+  esac
+  AHOME="$AGENT_ROOT/$1/home"; ADATA="$AGENT_ROOT/$1/data"; ACACHE="$AGENT_ROOT/$1/cache"
+}
 agent_config() {
   local rules perm a
   rules=$({ printf '%s\n' "${ALLOWED_TOOLS[@]}" | sed -n 's/^Bash(\(.*\):\*)$/\1/p'; printf '%s\n' "${FREE_EXTRA_BASH[@]}"; } | jq -R . | jq -sc '
@@ -382,12 +394,14 @@ agent_config() {
            edit:"allow", glob:"allow", grep:"allow",
            list:"allow", todowrite:"allow", todoread:"allow", bash:$b, doom_loop:"deny",
            external_directory:"deny", webfetch:"deny", websearch:"deny"}')
-  mkdir -p "$AGENT_CFG"/{opencode,kilo} "$AGENT_DATA"/{opencode,kilo}
+  mkdir -p "$AGENT_CFG"/{opencode,kilo}
   jq -n --argjson p "$perm" '{"$schema":"https://opencode.ai/config.json", permission:$p}' > "$AGENT_CFG/opencode/opencode.json"
   jq -n --argjson p "$perm" '{"$schema":"https://app.kilo.ai/config.json",  permission:$p}' > "$AGENT_CFG/kilo/kilo.json"
-  # separate session history from yours; share only the login
+  # separate session history from yours; share only the login (each in its own agent's data dir)
   for a in opencode kilo; do
-    [[ -f $HOME/.local/share/$a/auth.json ]] && ln -sf "$HOME/.local/share/$a/auth.json" "$AGENT_DATA/$a/auth.json"
+    agent_dirs "$a" || continue
+    mkdir -p -m 700 "$ADATA"
+    [[ -f $HOME/.local/share/$a/auth.json ]] && ln -sf "$HOME/.local/share/$a/auth.json" "$ADATA/auth.json"
   done
   # agy and vibe get the same command allowlist. Both deny anything else in headless mode.
 # (their model API hosts are in AGENT_HOSTS, config.sh)
@@ -397,17 +411,17 @@ agent_config() {
   jq -nc --argjson a "$allow" '{allowNonWorkspaceAccess:false,
       permissions:{allow:[$a[] | "command(\(.))"], deny:["command(git push)","command(gh)","command(curl)","command(wget)"]}}' \
     > "$AGENT_CFG/agy-settings.json"
-  mkdir -p "$STATE/agent-home/.gemini/antigravity-cli" "$STATE/agent-home/.vibe"
-  cp "$AGENT_CFG/agy-settings.json" "$STATE/agent-home/.gemini/antigravity-cli/settings.json"
+  mkdir -p -m 700 "$AGENT_ROOT/agy/home/.gemini/antigravity-cli" "$AGENT_ROOT/vibe/home/.vibe"
+  cp "$AGENT_CFG/agy-settings.json" "$AGENT_ROOT/agy/home/.gemini/antigravity-cli/settings.json"
   { echo 'enable_connectors = false'; echo 'enable_mcp = false'; echo 'outside_workdir = "deny"'
-    echo 'disabled_tools = ["web_fetch", "web_search", "task", "skill", "ask_user_question"]'
+    echo 'disabled_tools = ["web_fetch", "web_search", "agents.spawn", "skill", "ask_user_question"]'
     # no "Co-Authored-By: Mistral Vibe" in commits (its multi-line commit got denied, and the
     # bot adds its own trailer); no telemetry or self-update from inside the sandbox
     echo 'include_commit_signature = false'; echo 'enable_telemetry = false'
-    echo 'enable_update_checks = false'; echo 'enable_auto_update = false'
+    echo 'enable_update_checks = false'
     echo '[tools.bash]'; echo 'permission = "ask"'
     echo "allowlist = $(jq -c . <<<"$allow")"
-    echo 'denylist = ["git push", "gh", "curl", "wget", "sudo"]'; } > "$STATE/agent-home/.vibe/config.toml"
+    echo 'denylist = ["git push", "gh", "curl", "wget", "sudo"]'; } > "$AGENT_ROOT/vibe/home/.vibe/config.toml"
 }
 
 # A repo with its own config for this agent could override the sandbox's rules, so that agent
@@ -420,6 +434,43 @@ has_agent_config() {
     vibe) [[ -e $1/.vibe ]] ;;
     *) return 1 ;;
   esac
+}
+
+# ---- agent layout migration: the old shared dirs -> state/agents/<a>/{home,data,cache} ----
+# One table, used in both directions. It moves the paths that hold logins and agent config; the rest
+# of the old shared home/cache is scratch and can be deleted after a good run. A missing source is
+# skipped and an existing target is never overwritten, so a second run changes nothing. --revert
+# puts the paths back for `install.sh --rollback fix84`, which knows only the old layout.
+migrate_pairs() {
+  printf '%s\t%s\n' \
+    "$STATE/agent-data/opencode"              "$AGENT_ROOT/opencode/data" \
+    "$STATE/agent-data/kilo"                  "$AGENT_ROOT/kilo/data" \
+    "$STATE/agent-data/keyrings"              "$AGENT_ROOT/agy/data/keyrings" \
+    "$STATE/agent-home/.vibe"                 "$AGENT_ROOT/vibe/home/.vibe" \
+    "$STATE/agent-home/.gemini"               "$AGENT_ROOT/agy/home/.gemini" \
+    "$STATE/agent-home/.claude"               "$AGENT_ROOT/claude/home/.claude" \
+    "$STATE/agent-home/.local/state/opencode" "$AGENT_ROOT/opencode/home/.local/state/opencode" \
+    "$STATE/agent-home/.local/state/kilo"     "$AGENT_ROOT/kilo/home/.local/state/kilo" \
+    "$STATE/agent-cache/opencode"             "$AGENT_ROOT/opencode/cache/opencode" \
+    "$STATE/agent-cache/kilo"                 "$AGENT_ROOT/kilo/cache/kilo" \
+    "$STATE/agent-cache/claude"               "$AGENT_ROOT/claude/cache/claude" \
+    "$STATE/agent-cache/claude-cli-nodejs"    "$AGENT_ROOT/claude/cache/claude-cli-nodejs"
+}
+migrate_agents() { # [--revert]
+  local revert=false from to t n=0
+  [[ ${1:-} == --revert ]] && revert=true
+  while IFS=$'\t' read -r from to; do
+    if $revert; then t=$from; from=$to; to=$t; fi
+    [[ -e $from || -L $from ]] || continue
+    if [[ -e $to || -L $to ]]; then echo "kept $to (already exists)"; continue; fi
+    mkdir -p -m 700 "$(dirname "$to")" || return 1
+    mv -- "$from" "$to" || return 1
+    if [[ -L $to ]]; then :
+    elif [[ -d $to ]]; then chmod 700 "$to"
+    else chmod 600 "$to"; fi
+    echo "moved $from -> $to"; n=$((n + 1))
+  done < <(migrate_pairs)
+  echo "$($revert && echo reverted || echo migrated) $n path(s)"
 }
 
 # Free agents run inside bubblewrap: the agent's permission rules only filter command names
@@ -438,7 +489,8 @@ GIT_X=(-c "core.excludesFile=$BOT_EXCLUDES")
 SANDBOX=()
 # agy keeps its Google login only in a Secret Service keyring (no file option). The sandbox
 # can't reach your desktop keyring (no D-Bus), so agy gets a private bus + gnome-keyring whose
-# keyring lives in the bot's agent-data (keyrings/), signed in once with `autopilot.sh agy-login`.
+# keyring lives in agy's own data dir (agents/agy/data/keyrings/), signed in once with
+# `autopilot.sh agy-login`.
 # Its password is fixed: like opencode's auth.json, the protection is that only the bot sees it.
 # agy's model API host is in AGENT_HOSTS (config.sh): agy reaches it through the egress proxy.
 AGY_KEYRING=(/usr/bin/bash -c 'mkdir -m700 -p "$XDG_RUNTIME_DIR"; exec dbus-run-session -- /usr/bin/bash -c '\''
@@ -506,11 +558,17 @@ cleanup_sandbox_placeholders() {
   SANDBOX_PLACEHOLDERS=()
 }
 
-sandbox_for() { # <dir> [claude] [mode]: mode "" = an agent (the agent proxy); deps = a dependency install (the registry proxy,
-  # its own home and cache, no agent config or login); net = the step's own network, for interactive logins
-  local d=$1 common gd p v sock mode=${3:-agent} home cache cfg data real_home=$HOME
+sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy); deps = a dependency install (the registry proxy,
+  # its own home and cache, no agent config or login); net = the step's own network, for interactive logins.
+  # <agent> is mandatory outside deps mode and must be one of AGENT_NAMES, or none for a sandbox that must
+  # hold no agent state (MWG, grading untrusted trial code): an empty or unknown name fails closed.
+  local d=$1 ag=${2:-} common gd p v sock mode=${3:-agent} home cache cfg data real_home=$HOME
   if [[ $mode == deps ]]; then home="$STATE/deps-home"; cache="$STATE/deps-cache"; cfg="$home/.config"; data="$home/.local/share"
-  else home="$STATE/agent-home"; cache="$STATE/agent-cache"; cfg=$AGENT_CFG; data=$AGENT_DATA; fi
+  elif [[ $ag == none ]]; then home="$STATE/scratch/home"; cache="$STATE/scratch/cache"; cfg=$AGENT_CFG; data="$STATE/scratch/data"
+  else
+    agent_dirs "$ag" || return 1
+    home=$AHOME; cache=$ACACHE; cfg=$AGENT_CFG; data=$ADATA
+  fi
   common=$(git -C "$d" rev-parse --path-format=absolute --git-common-dir) || return 1
   gd=$(git -C "$d" rev-parse --path-format=absolute --git-dir) || return 1
   mkdir -p "$home" "$cache" "$cfg" "$data"
@@ -544,17 +602,16 @@ sandbox_for() { # <dir> [claude] [mode]: mode "" = an agent (the agent proxy); d
   SANDBOX+=(--ro-bind "$common" "$common" --bind "$common/objects" "$common/objects")
   [[ $gd != "$common" ]] && SANDBOX+=(--bind "$gd" "$gd") || SANDBOX+=(--bind "$common" "$common")
   SANDBOX+=(--bind "$d" "$d" --bind "$home" "$home" --bind "$cache" "$cache")
-  [[ $mode == deps ]] || SANDBOX+=(--ro-bind "$AGENT_CFG" "$AGENT_CFG" --bind "$AGENT_DATA" "$AGENT_DATA")
+  [[ $mode == deps ]] || SANDBOX+=(--ro-bind "$AGENT_CFG" "$AGENT_CFG" --bind "$data" "$data")
   # The bot's own git calls run outside the sandbox: an agent repointing the worktree's gitlink
   # (.git file) or commondir/gitdir at a repo it controls would hand them a hostile config
   # (credential.helper, core.sshCommand, ...). Read-only binds also block replacing them (EBUSY).
   for p in "$d/.git" "$gd/commondir" "$gd/gitdir" "$common/config" "$common/hooks"; do
     [[ -f $p || ( $p == "$common/hooks" && -d $p ) ]] && SANDBOX+=(--ro-bind "$p" "$p")
   done
-  if [[ $mode != deps ]]; then
-    for p in opencode kilo; do
-      [[ -f $HOME/.local/share/$p/auth.json ]] && SANDBOX+=(--ro-bind "$HOME/.local/share/$p/auth.json" "$HOME/.local/share/$p/auth.json")
-    done
+  # only this agent's own login (in its data dir, a link to the host file): never another agent's
+  if [[ $mode != deps && ( $ag == opencode || $ag == kilo ) ]]; then
+    [[ -f $HOME/.local/share/$ag/auth.json ]] && SANDBOX+=(--ro-bind "$HOME/.local/share/$ag/auth.json" "$HOME/.local/share/$ag/auth.json")
   fi
   SANDBOX+=(--chdir "$d"
     --setenv PATH "$d/.venv/bin:$d/node_modules/.bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.local/share/pnpm:/usr/local/bin:/usr/bin"
@@ -568,7 +625,7 @@ sandbox_for() { # <dir> [claude] [mode]: mode "" = an agent (the agent proxy); d
     --setenv GIT_CONFIG_KEY_1 gc.auto --setenv GIT_CONFIG_VALUE_1 0
     --setenv GIT_CONFIG_KEY_2 core.excludesFile --setenv GIT_CONFIG_VALUE_2 "$BOT_EXCLUDES")
   [[ -d $d/.venv ]] && SANDBOX+=(--setenv VIRTUAL_ENV "$d/.venv")
-  if [[ ${2:-} == claude ]]; then   # bot-only Claude config; token arrives on fd 3; scrubbed from subprocesses
+  if [[ $ag == claude ]]; then   # bot-only Claude config; token arrives on fd 3; scrubbed from subprocesses
     mkdir -p "$STATE/claude-config"
     SANDBOX+=(--bind "$STATE/claude-config" "$STATE/claude-config" --setenv CLAUDE_CONFIG_DIR "$STATE/claude-config"
       --setenv CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR 3 --setenv CLAUDE_CODE_SUBPROCESS_ENV_SCRUB 1
@@ -711,7 +768,7 @@ free_step() {
   local agent=${1%%:*} model=${1#*:} out=$3 rc err="${3%.jsonl}.err" tmp="${3%.jsonl}.err.tmp"
   free_cmd "$agent" "$model" "${5:-}" "${6:-}" || return 1
   if [[ $agent == agy ]]; then agy_grant "$2" || { log "  couldn't grant agy its directory; not starting it"; return 1; }; fi
-  { if [[ $agent == agy ]]; then jq -Rsc '{event: "user", message: {content: .}}'; else cat; fi; } | { sandbox_for "$2" || { fail "sandbox setup failed for $out"; exit 1; }
+  { if [[ $agent == agy ]]; then jq -Rsc '{event: "user", message: {content: .}}'; else cat; fi; } | { sandbox_for "$2" "$agent" || { fail "sandbox setup failed for $out"; exit 1; }
     RUN_WATCH="free_stuck $out" run_timed "$4" "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" "${FREE_CMD[@]}"; } >> "$out" 2> "$tmp"
   rc=$?
   # the full stderr stays next to the events; the day log gets it timestamped, one short line each
@@ -929,6 +986,15 @@ free_failed() {
 LEFTOVER_SECRET_GLOBS=('**/.env' '**/.env.*' '**/*.env' '**/*.pem' '**/*.key' '**/*.p12' '**/*.pfx' '**/*.keystore'
   '**/id_rsa*' '**/id_ed25519*' '**/id_ecdsa*' '**/.netrc' '**/.npmrc' '**/.pypirc' '**/.git-credentials'
   '**/credentials' '**/credentials.json' '**/*service-account*.json')
+# is_protected <path>: does PROTECTED_PATHS cover it? Case-insensitive, and NUL-safe because a name
+# may hold a newline (git then quotes it unless the list is NUL-delimited). Fails closed: a bad
+# pattern or a grep error counts as protected. config_errors() rejects a pattern that doesn't compile.
+is_protected() {
+  local rc
+  printf '%s\0' "$1" | $GREP -ziqE -- "$PROTECTED_PATHS" 2>/dev/null; rc=$?
+  (( rc == 2 )) && return 0
+  return $rc
+}
 commit_leftovers() {
   [[ -n $(git "${GIT_X[@]}" -C "$1" status --porcelain) ]] || return 0
   # Tracked files still go in: the owner committed them, so changes to them are real work.
@@ -938,7 +1004,7 @@ commit_leftovers() {
   while IFS= read -r -d '' f; do
     [[ $(stat -c %s -- "$f") == 0 ]] || continue
     rel=${f#"$1"/}
-    printf '%s\n' "$rel" | $GREP -qE "$PROTECTED_PATHS" || continue
+    is_protected "$rel" || continue
     ex+=(":(exclude,glob)$rel")
   done < <(find "$1" \( -name .git -o -name node_modules -o -name .venv \) -prune -o -type f -size 0 -print0)
   git "${GIT_X[@]}" -C "$1" add -A -- . "${ex[@]}" || return 1
@@ -950,26 +1016,37 @@ commit_leftovers() {
 # A wipe (every line of a file deleted) reads as a normal edit in a diff; the size check is what catches it.
 emptied_files() {
   local f old
-  git -C "$1" diff --no-renames --name-only --diff-filter=AM "$2"..HEAD | while IFS= read -r f; do
+  # -z: without it git quotes unusual names, and a quoted name slips past the anchored patterns
+  while IFS= read -r -d '' f; do
     [[ $(git -C "$1" cat-file -s "HEAD:$f" 2>/dev/null) == 0 ]] || continue
     old=$(git -C "$1" cat-file -s "$2:$f" 2>/dev/null || echo 0)
-    if (( old > 0 )) || printf '%s\n' "$f" | $GREP -qE "$PROTECTED_PATHS"; then printf '%s (emptied)\n' "$f"; fi
-  done
+    if (( old > 0 )) || is_protected "$f"; then printf '%s (emptied)\n' "$f"; fi
+  done < <(git -C "$1" diff --no-renames --name-only -z --diff-filter=AM "$2"..HEAD 2>/dev/null)
 }
 # Commits since <base-ref> touching PROTECTED_PATHS, or emptying a file (see emptied_files)?  prints them
 # --no-renames: a rename shows both the old and the new path, so moving a protected file out of the way is caught
 protected_touched() {
-  local em f; em=$(emptied_files "$1" "$2")
+  local em f tf; tf=$(mktemp) || { printf '(could not list changed files)\n'; return 0; }
+  em=$(emptied_files "$1" "$2")
+  # Fails closed: a bad base ref must not read as "nothing protected changed".
+  if ! git -C "$1" diff --no-renames --name-only -z "$2"..HEAD > "$tf" 2>/dev/null; then
+    printf '(could not list changed files)\n'; rm -f "$tf"; return 0
+  fi
   # a protected file that was also emptied is listed once, with its tag
-  { git -C "$1" diff --no-renames --name-only "$2"..HEAD | $GREP -E "$PROTECTED_PATHS"; } | while IFS= read -r f; do
+  while IFS= read -r -d '' f; do
+    is_protected "$f" || continue
     $GREP -qxF "$f (emptied)" <<<"$em" || printf '%s\n' "$f"
-  done
+  done < "$tf"
+  rm -f "$tf"
   [[ -n $em ]] && printf '%s\n' "$em"
   return 0
 }
 pr_protected_files() { # <repo> <n>: the protected files a PR changes (empty: none); fails if GitHub can't list them
-  local files; files=$(gh api --paginate "repos/$OWNER/$1/pulls/$2/files" --jq '.[] | .filename, (.previous_filename // empty)' 2>>"$LOG") || return 1
-  printf '%s\n' "$files" | { $GREP -E "$PROTECTED_PATHS" || true; } | head -n 5 | tr '\n' ' '   # no match is not an error (pipefail)
+  local files f; files=$(gh api --paginate "repos/$OWNER/$1/pulls/$2/files" --jq '.[] | .filename, (.previous_filename // empty)' 2>>"$LOG") || return 1
+  while IFS= read -r f; do
+    [[ -n $f ]] || continue
+    if is_protected "$f"; then printf '%s\n' "$f"; fi
+  done <<<"$files" | head -n 5 | tr '\n' ' '   # no match is not an error (pipefail)
 }
 
 # ----------------------------------------------------------------- repos ----
@@ -1047,7 +1124,7 @@ push_wt() {
         git -C "$WT_DIR" log -p --no-ext-diff --diff-merges=remerge --format= HEAD --not --remotes | $GREP -E '^[+]' | $GREP -vE '^[+]{3} ')
   if kind=$(secret_in <<<"$new"); then
     p="$STATE/blocked/$1-$(date +%F-%H%M%S).patch"
-    (umask 077; git -C "$WT_DIR" format-patch --stdout HEAD --not --remotes > "$p" 2>/dev/null)
+    (umask 077; git -C "$WT_DIR" format-patch --stdout --diff-merges=first-parent HEAD --not --remotes > "$p" 2>/dev/null)
     fail "blocked a push to $1 ($2)" "the new commits contain $kind; nothing was pushed. Patch: $p"
     return 2
   fi
@@ -1056,7 +1133,7 @@ push_wt() {
     # The next prep_worktree resets the worktree, so keep the work (2026-11-08: a fix was lost this way)
     p="$STATE/unpushed/$1-$(date +%F-%H%M%S).patch"
     mkdir -p "$STATE/unpushed"
-    (umask 077; git -C "$WT_DIR" format-patch --stdout HEAD --not --remotes > "$p" 2>/dev/null)
+    (umask 077; git -C "$WT_DIR" format-patch --stdout --diff-merges=first-parent HEAD --not --remotes > "$p" 2>/dev/null)
     UNPUSHED=$p
     fail "push to $1 ($2) failed" "the commits are saved in $p"
     return 1
@@ -1108,9 +1185,10 @@ housekeeping() {
       log "  removed the idle $repo worktree (unused ${WT_KEEP_DAYS:-7}+ days, ${mb:-?}M)"
     fi
   done
-  # deps installs use their own home/cache (sandbox_for ... deps) and grew without bound.
-  for c in "$STATE/agent-cache/uv" "$STATE/agent-home/.npm" "$STATE/agent-cache/pip" \
-           "$STATE/deps-cache" "$STATE/deps-home/.npm"; do
+  # each agent's home/cache (sandbox_for) and the deps installs grew without bound.
+  local caches=("$STATE/deps-cache" "$STATE/deps-home/.npm") a
+  for a in "${AGENT_NAMES[@]}"; do caches+=("$AGENT_ROOT/$a/cache/uv" "$AGENT_ROOT/$a/home/.npm" "$AGENT_ROOT/$a/cache/pip"); done
+  for c in "${caches[@]}"; do
     [[ -d $c ]] || continue
     mb=$(excl_mb "$c")
     (( ${mb:-0} > ${CACHE_MAX_MB:-300} )) || continue
@@ -1119,8 +1197,8 @@ housekeeping() {
   done
   find "$STATE/grades" -maxdepth 1 -type f -mtime +30 -delete 2>/dev/null
   ls -1t "$STATE"/autopilot.sh.bak* 2>/dev/null | tail -n +16 | xargs -r rm -f --
-  if [[ -f $AGENT_DATA/opencode/opencode.db ]] && command -v sqlite3 >/dev/null; then
-    sqlite3 "$AGENT_DATA/opencode/opencode.db" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true
+  if [[ -f $AGENT_ROOT/opencode/data/opencode.db ]] && command -v sqlite3 >/dev/null; then
+    sqlite3 "$AGENT_ROOT/opencode/data/opencode.db" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true
   fi
   mb=$(prune_run_logs); freed=$((freed + ${mb:-0}))
   (( freed )) && log "housekeeping freed ${freed}M"
@@ -1205,7 +1283,7 @@ prep_deps() {
   if (( need )); then
     dl="$LOGS/deps-$(date +%F-%H%M%S)-$repo.log"
     log "  installing dependencies (sandboxed): ${steps[*]}"
-    if ! sandbox_for "$d" "" deps; then
+    if ! sandbox_for "$d" none deps; then
       log "  dependency install skipped: its sandbox did not start (see $LOG)"
       DEPS_NOTE="Installing the dependencies was skipped (the sandbox did not start), so tests may not run."
       return 0
@@ -1249,9 +1327,9 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
   number title createdAt headRefName headRefOid mergeable reviewDecision baseRefName
   repository{name}
   labels(first:20){nodes{name}}
-  commits(last:1){nodes{commit{committedDate message parents(first:2){nodes{oid committedDate}} statusCheckRollup{contexts(first:100){nodes{__typename
+  commits(last:1){nodes{commit{committedDate message parents(first:2){nodes{oid committedDate}} signature{isValid wasSignedByGitHub} statusCheckRollup{contexts(first:100){nodes{__typename
     ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}
-  recent:commits(last:15){nodes{commit{oid committedDate message parents(first:2){nodes{oid}}}}}
+  recent:commits(last:15){nodes{commit{oid committedDate message parents(first:2){nodes{oid}} signature{isValid wasSignedByGitHub}}}}
   reviews(last:50){nodes{author{login} submittedAt commit{oid} body}}
   reviewThreads(first:100){nodes{id isResolved isOutdated path line comments(first:20){nodes{author{login} createdAt body}}}}
   comments(last:100){nodes{author{login} createdAt updatedAt body}}
@@ -1285,7 +1363,10 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
   jq --arg trusted "$TRUSTED_REVIEWERS" --arg claude_check "$CLAUDE_REVIEW_CHECK" --argjson carry "${carry:-"{}"}" \
      --argjson reseen "${reseen:-[]}" --arg label "$LABEL" --arg owner "$OWNER" '
   def isfail: IN("FAILURE","ERROR","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE");
-  def iscr: (. // "") | startswith("coderabbitai");
+  # Exact logins, as GraphQL reports the apps (no [bot] suffix). A prefix match let any stranger named
+  # "coderabbitai-x" or "claude-x" post a clean verdict that opened the merge gate.
+  def iscr: (. // "") == "coderabbitai";
+  def isclaude: (. // "") == "claude";
   # CodeRabbit opens a thread with its verification scripts ("Supported by static analysis", "Analysis
   # chain"), often longer than the 2500-char cut: on 2026-11-08 the finding itself started at char
   # ~4000, so the agent declined findings it never saw. Drop those blocks and the layout-only HTML.
@@ -1296,7 +1377,11 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
   # the bot reply to a declined thread (fix_pr)
   def isdecline: (.body // "") | startswith("Not applying this:") and contains("_(pr-autopilot)_");
   # a commit that only merges the base branch <b> in ("Merge branch master into x", local or the GitHub button)
-  def basemerge($b): ((.parents.nodes // []) | length) == 2 and ((.message // "") as $m
+  # Only a merge commit GitHub itself made and signed (the "Update branch" button / API) counts: the message
+  # is free text, so an agent-resolved conflict (default message "Merge branch ... into ...") or a crafted
+  # two-parent commit must not inherit the verdicts of the commit it was merged onto. Those get a fresh review.
+  def ghsigned: (.signature.isValid == true) and (.signature.wasSignedByGitHub == true);
+  def basemerge($b): ghsigned and ((.parents.nodes // []) | length) == 2 and ((.message // "") as $m
     | ($m | startswith("Merge branch \u0027" + $b + "\u0027 into ")) or ($m | startswith("Merge remote-tracking branch \u0027origin/" + $b + "\u0027 into ")));
   [.data.search.nodes[] | select(.number) | .headRefOid as $head |
    (.commits.nodes[0].commit) as $c |
@@ -1312,12 +1397,12 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
    (INDEX((.recent.nodes // [])[].commit; .oid)) as $byoid |
    ([ ($byoid[$head] // $c) | recurse(if basemerge($b) then (.parents.nodes[0].oid as $p | $byoid[$p] // {oid:$p}) else empty end) ]
      | .[1:]) as $chain |
-   (if ($par|length) == 2 and any($olds[]; .sha == $par[0]) then $olds
+   (if ($par|length) == 2 and any($olds[]; .sha == $par[0]) and ($c | ghsigned) then $olds
     else [$chain[] | {sha:.oid, t:((.committedDate // $c.committedDate) | fromdate)}] end) as $via |
    ([$head] + [$via[].sha]) as $heads |
    (if ($via|length) > 0 then ([$via[].t] | min) else ($c.committedDate|fromdate) end) as $since |
    # Claude code-review comments posted after the latest (reviewed) commit
-   [.comments.nodes[] | select((.author.login // "") | test("^claude")) | select(.body | startswith("## Code review"))
+   [.comments.nodes[] | select(.author.login | isclaude) | select(.body | startswith("## Code review"))
       | select((.createdAt|fromdate) >= $since)] as $clr |
    [($c.statusCheckRollup.contexts.nodes // [])[] |
       {name:(.name // .context), s:(if .__typename=="CheckRun" then (if .status=="COMPLETED" then (.conclusion // "NEUTRAL") else "PENDING" end) else .state end)}
@@ -1372,9 +1457,9 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
      # The code-review plugin stops when "Claude has already commented on this PR", so after a bot fix
      # no new verdict ever comes (2026-11-09: antivirus_arm64#123, anticheat-arm64#138). Its first review
      # carries over (the owner chose this) when it ended clean or as inline threads, never as a listed-issues summary.
-     claude_carry:(([.comments.nodes[] | select((.author.login // "") | test("^claude")) | select(.body | startswith("## Code review"))] | last) as $lc
+     claude_carry:(([.comments.nodes[] | select(.author.login | isclaude) | select(.body | startswith("## Code review"))] | last) as $lc
                    | if $lc != null then ($lc.body | contains("No issues found"))
-                     else any(.reviews.nodes[]; (.author.login // "") | test("^claude")) end),
+                     else any(.reviews.nodes[]; .author.login | isclaude) end),
      claude_clean:(($clr | last // {body:""}).body | contains("No issues found. Checked for bugs and CLAUDE.md compliance.")),
      claude_issues:(($clr | last) as $l | if $l == null or ($l.body | contains("No issues found")) then ""
                     else ($l.body | gsub("<!--[\\s\\S]*?-->";"") | .[0:4000]) end),
@@ -1792,6 +1877,96 @@ FIX_SCHEMA='{"type":"object","properties":{
  "needs_human":{"type":"boolean"},"needs_human_reason":{"type":"string"}},
  "required":["summary","declined","needs_human"]}'
 
+# save_fix_record <repo> <n> <branch> <pr-json> <result-json|null>:
+# a fix push failed, so keep what finishing it later needs beside push_wt's patch (owner-only):
+# the branch head it was based on, the fix commit, and what the agent answered.
+save_fix_record() {
+  local f="${UNPUSHED%.patch}.json" head=${6:-} commit base_sha
+  [[ -n $UNPUSHED ]] || return 0
+  [[ -n $head ]] || head=$(git -C "$WT_DIR" rev-parse "$REMOTE/$3" 2>/dev/null) || head=$(jq -r '.head // ""' <<<"$4")
+  commit=$(git -C "$WT_DIR" rev-parse HEAD 2>/dev/null) || return 0
+  # For a base merge, what came from the base is not the bot's change: keep the base it merged, so
+  # replay can check the merge's own work and not upstream .github changes.
+  if [[ $(git -C "$WT_DIR" rev-list --parents -n1 HEAD 2>/dev/null | wc -w) -gt 2 ]]; then
+    base_sha=$(git -C "$WT_DIR" rev-parse HEAD^2 2>/dev/null || true)
+  else
+    base_sha=$(git -C "$WT_DIR" rev-parse "$REMOTE/$(jq -r '.base // empty' <<<"$4")" 2>/dev/null || true)
+  fi
+  (umask 077; jq -cn --arg repo "$1" --argjson n "$2" --arg branch "$3" --arg head "$head" \
+    --arg commit "$commit" --arg base_sha "$base_sha" --arg engine "$ENGINE" --argjson result "$5" \
+    --argjson threads "$(jq -c '[.threads[]? | {id, path, reply:(.reply != null)}]' <<<"$4")" \
+    --arg cbi "$(jq -r '.cr_body_issues // ""' <<<"$4")" \
+    '{kind:"fix", repo:$repo, n:$n, branch:$branch, head:$head, commit:$commit, base_sha:$base_sha,
+      engine:$engine, result:$result, threads:$threads, cr_body_issues:$cbi}' > "$f") || { rm -f "$f"; return 1; }
+}
+
+# thread_replied <thread-id>: 0 = the bot's decline reply is already on it, 1 = it is not, 2 = unknown.
+# Used only when replaying a fix whose push already happened, so a finish that was cut short does
+# not post the same reply twice.
+thread_replied() {
+  local body
+  body=$(gh api graphql -f id="$1" -f query='query($id:ID!){node(id:$id){... on PullRequestReviewThread{comments(last:100){nodes{author{login} body}}}}}' 2>/dev/null) || return 2
+  [[ $(jq -r --arg o "$OWNER" 'any(.data.node.comments.nodes[]?; (.author.login // "") == $o
+      and ((.body // "") | startswith("Not applying this:") and contains("_(pr-autopilot)_")))' <<<"$body" 2>/dev/null) == true ]] && return 0
+  return 1
+}
+
+# finish_fix <repo> <n> <branch> <pr-json> <result-json> <ahead> [recover]:
+# the steps after a fix commit is on the branch: record the push, reply to declined threads and
+# resolve the addressed ones, and save the bodyfix/reopened markers. recover=1 means a replay found
+# the commits already pushed, so a decline reply that is already on its thread is not posted twice.
+finish_fix() {
+  local repo=$1 n=$2 branch=$3 pr=$4 out=$5 ahead=$6 recover=${7:-0}
+  local d=$WT_DIR cbi tid tpath reason touched tr
+  if (( ahead > 0 )); then
+    (( recover )) || log "  pushed $ahead commit(s)"
+    record_push "$repo#$n"
+  fi
+  [[ -n $out && $out != null ]] || return 0
+  cbi=$(jq -r '.cr_body_issues // ""' <<<"$pr")
+  # This round's answer stands: reopened threads aren't reopened again, and the non-thread findings
+  # of this commit aren't sent again once a fix commit is pushed (a new commit gets a new CodeRabbit review).
+  jq -r '.threads[] | select(.reply) | .id' <<<"$pr" >> "$STATE/reopened/$repo-$n"
+  (( ahead > 0 )) && [[ -n $cbi ]] && jq -r .head <<<"$pr" > "$STATE/bodyfix/$repo-$n"
+  # Reply to declined threads and resolve them. Resolve the others only if a change was pushed and
+  # the thread was addressed: listed in "fixed", or its file changed. Resolving every thread hid
+  # the ones an agent skipped.
+  touched=$(git -C "$d" diff --name-only "$REMOTE/$branch" HEAD 2>/dev/null)
+  while IFS=$'\t' read -r tid tpath; do
+    [[ -z $tid ]] && continue
+    reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
+    if [[ -n $reason ]]; then
+      local post=1
+      if (( recover )); then
+        thread_replied "$tid"; tr=$?
+        (( tr == 1 )) || { post=0; log "  not replying to thread $tid again ($( (( tr == 0 )) && echo 'the reply is there' || echo "couldn't check" ))"; }
+      fi
+      if (( post )); then
+        safe_text "thread reply" "$repo#$n" "$reason" || continue
+        gh api graphql -f id="$tid" -f body="Not applying this: $reason
+
+_(pr-autopilot)_" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || continue
+      fi
+    elif (( ahead == 0 )); then continue
+    else
+      # "fixed" given: trust it. Missing (weaker models skip optional keys): fall back to the file.
+      case $(jq -r --arg t "$tid" 'if (.fixed | type) == "array" and (.fixed | length) > 0 then (.fixed | index($t) != null) else "nolist" end' <<<"$out") in
+        true) ;;
+        nolist) $GREP -qxF -- "$tpath" <<<"$touched" || { log "  leaving the thread on $tpath open: its file is unchanged"; continue; } ;;
+        *) log "  leaving the thread on $tpath open: the agent did not list it as fixed"; continue ;;
+      esac
+    fi
+    gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}' >/dev/null
+  done < <(jq -r '.threads[] | [.id, (.path // "")] | @tsv' <<<"$pr")
+
+  if [[ $(jq -r .needs_human <<<"$out") == true ]]; then
+    local msg; msg="pr-autopilot needs a human: $(jq -r '.needs_human_reason // ""' <<<"$out")"
+    safe_text comment "$repo#$n" "$msg" || msg="pr-autopilot needs a human (reason withheld by the bot's secret scan; see its log)."
+    gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null
+    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")"
+  fi
+}
+
 fix_pr() {
   local pr=$1 repo n branch base title title_safe d conflict=""
   repo=$(jq -r .repo <<<"$pr"); n=$(jq -r .n <<<"$pr"); branch=$(jq -r .branch <<<"$pr")
@@ -1804,10 +1979,13 @@ fix_pr() {
   [[ $DRY_RUN == 1 ]] && { log "  DRY-RUN: would run $ENGINE to fix $repo#$n"; return; }
   prep_worktree "$repo" "$branch" || { fail "worktree setup failed for $repo"; return 1; }
   d=$WT_DIR
+  # the branch head this fix starts from, saved with a failed push so replay can prove it didn't move
+  local fix_head; fix_head=$(git -C "$d" rev-parse "$REMOTE/$branch" 2>/dev/null || true)
   if [[ $(jq -r .mergeable <<<"$pr") == CONFLICTING ]]; then
     if git -C "$d" merge -q --no-edit "$REMOTE/$base" >/dev/null 2>&1; then
       log "  merged $base cleanly, no Claude needed"
       push_wt "$repo" "$branch"; rc=$?
+      (( rc == 1 )) && save_fix_record "$repo" "$n" "$branch" "$pr" null "$fix_head"
       (( rc == 2 )) && add_label "$repo" "$n" "$LABEL-needs-human" "the bot's merge was blocked: its commits looked like they contained a credential"
       (( rc )) && return 1
       record_push "$repo#$n"; return
@@ -1848,7 +2026,7 @@ fix_pr() {
   # migration, and CodeRabbit's next finding was about the checkpoints). Removing the extra code worked
   # where extending it didn't (rhythm-linux#8 round 4: reverted the out-of-scope rollback, both findings gone).
   # Counted below, once an agent has actually run: a handoff (rc 2/3) doesn't use up a round.
-  local round scope=""; round=$(( $(cat "$STATE/rounds/$repo-$n" 2>/dev/null || echo 0) + 1 ))
+  local round prev_round scope=""; prev_round=$(cat "$STATE/rounds/$repo-$n" 2>/dev/null || echo 0); round=$(( prev_round + 1 ))
   (( round >= 3 )) && scope="
 - This is fix round $round of at most $MAX_FIX_ROUNDS for this PR, and every round so far has drawn new findings. Keep this round small and on the PR's purpose (\"$title_safe\"). If a finding is about code that earlier fix rounds added beyond that purpose, prefer simplifying or removing that code over extending it. Don't add new machinery (storage, migrations, new modes or subsystems) to cover an edge case; a finding that would need it can be declined as out of scope for this PR, saying what a follow-up would need."
   local data_tag="github_data_$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')"
@@ -1919,46 +2097,16 @@ EOF
   fi
   if (( ahead > 0 )); then
     push_wt "$repo" "$branch"; rc=$?
+    if (( rc == 1 )); then
+      # A failed push is not a round: replay finishes this work, it is not redone by an agent.
+      if save_fix_record "$repo" "$n" "$branch" "$pr" "$out" "$fix_head"; then
+        if (( prev_round == 0 )); then rm -f "$STATE/rounds/$repo-$n"; else write_atomic "$STATE/rounds/$repo-$n" "$prev_round"; fi
+      fi
+    fi
     (( rc == 2 )) && add_label "$repo" "$n" "$LABEL-needs-human" "the bot's fix was blocked: its commits looked like they contained a credential"
     (( rc )) && return 1
-    log "  pushed $ahead commit(s)"
-    record_push "$repo#$n"
   fi
-  # This round's answer stands: reopened threads aren't reopened again, and the non-thread findings
-  # of this commit aren't sent again once a fix commit is pushed (a new commit gets a new CodeRabbit review).
-  jq -r '.threads[] | select(.reply) | .id' <<<"$pr" >> "$STATE/reopened/$repo-$n"
-  (( ahead > 0 )) && [[ -n $cbi ]] && jq -r .head <<<"$pr" > "$STATE/bodyfix/$repo-$n"
-  # Reply to declined threads and resolve them. Resolve the others only if a change was pushed and
-  # the thread was addressed: listed in "fixed", or its file changed. Resolving every thread hid
-  # the ones an agent skipped.
-  local tid tpath reason touched
-  touched=$(git -C "$d" diff --name-only "$REMOTE/$branch" HEAD 2>/dev/null)
-  while IFS=$'\t' read -r tid tpath; do
-    [[ -z $tid ]] && continue
-    reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
-    if [[ -n $reason ]]; then
-      safe_text "thread reply" "$repo#$n" "$reason" || continue
-      gh api graphql -f id="$tid" -f body="Not applying this: $reason
-
-_(pr-autopilot)_" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || continue
-    elif (( ahead == 0 )); then continue
-    else
-      # "fixed" given: trust it. Missing (weaker models skip optional keys): fall back to the file.
-      case $(jq -r --arg t "$tid" 'if (.fixed | type) == "array" and (.fixed | length) > 0 then (.fixed | index($t) != null) else "nolist" end' <<<"$out") in
-        true) ;;
-        nolist) $GREP -qxF -- "$tpath" <<<"$touched" || { log "  leaving the thread on $tpath open: its file is unchanged"; continue; } ;;
-        *) log "  leaving the thread on $tpath open: the agent did not list it as fixed"; continue ;;
-      esac
-    fi
-    gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}' >/dev/null
-  done < <(jq -r '.threads[] | [.id, (.path // "")] | @tsv' <<<"$pr")
-
-  if [[ $(jq -r .needs_human <<<"$out") == true ]]; then
-    local msg; msg="pr-autopilot needs a human: $(jq -r '.needs_human_reason // ""' <<<"$out")"
-    safe_text comment "$repo#$n" "$msg" || msg="pr-autopilot needs a human (reason withheld by the bot's secret scan; see its log)."
-    gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null
-    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")"
-  fi
+  finish_fix "$repo" "$n" "$branch" "$pr" "$out" "$ahead"
 }
 
 # ------------------------------------------------------------- discovery ----
@@ -2080,27 +2228,93 @@ replay_pending_prs() {
   return 0
 }
 
-# A discovery whose push failed left its commits (state/unpushed/X.patch) and its result (X.json).
+# A change whose push failed left its commits (state/unpushed/X.patch) and its result (X.json).
 # Publish it once pushing works again instead of running an agent on the same work twice
 # (2026-11-08: the #105 fix sat in a patch while its repo counted as scanned for days).
-# Succeeds if it took this tick's discovery turn.
+# kind:"fix" records (fix_pr) are finished on their PR instead of opening a new one.
 REPLAY_DAYS=7
+# unpushed_count: saved changes still waiting for a push (done/ and stale/ are kept for the owner).
+unpushed_count() { find "$STATE/unpushed" -maxdepth 1 -name '*.patch' 2>/dev/null | wc -l; }
+# shelve_unpushed <record> <patch> <repo> <why>: keep the files for the owner, stop replaying them
+shelve_unpushed() {
+  mkdir -p "$STATE/unpushed/stale"; mv -f "$1" "$2" "$STATE/unpushed/stale/"; rm -f "${1%.json}.tried"
+  log "  not replaying $(basename "$2"): $4 (moved to state/unpushed/stale)"
+  notify normal "pr-autopilot: saved work not published" "$3: $4. The commits are in $STATE/unpushed/stale/$(basename "$2")" "shelved $2"
+}
+# replay_fix <record> <patch> <sidecar>: finish a saved fix (see fix_pr). The PR must still be the
+# bot's, and the branch must be where the fix left it: if it moved, shelf it; never rebase it.
+# 0 = it did work (or backed off), 1 = nothing happened.
+replay_fix() {
+  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot
+  repo=$(jq -r .repo <<<"$out"); n=$(jq -r .n <<<"$out"); branch=$(jq -r .branch <<<"$out")
+  head=$(jq -r .head <<<"$out"); commit=$(jq -r .commit <<<"$out")
+  # a failed lookup is not a verdict on the PR: keep the work and try again in 6h
+  info=$(gh pr view "$n" -R "$OWNER/$repo" --json state,labels 2>/dev/null) || { touch "${j%.json}.tried"; return 0; }
+  state=$(jq -r .state <<<"$info"); labels=$(jq -r '[.labels[].name] | join(",")' <<<"$info")
+  if [[ $state != OPEN ]]; then shelve_unpushed "$j" "$p" "$repo" "the PR is $state"; return 1; fi
+  if [[ ,$labels, != *",$LABEL,"* ]]; then shelve_unpushed "$j" "$p" "$repo" "the PR lost its $LABEL label"; return 1; fi
+  if [[ ,$labels, == *",$LABEL-needs-human,"* || ,$labels, == *",$LABEL-stuck,"* ]]; then
+    shelve_unpushed "$j" "$p" "$repo" "the PR is parked ($labels)"; return 1
+  fi
+  log "finishing the saved fix for $repo#$n"
+  ENGINE=$(jq -r '.engine // "unknown:unknown"' <<<"$out"); set_attribution
+  [[ $DRY_RUN == 1 ]] && { log "  DRY-RUN: would apply $(basename "$p") and finish the fix"; return 0; }
+  prep_worktree "$repo" "$branch" || { log "  worktree setup failed; retrying next tick"; return 0; }
+  rh=$(git -C "$WT_DIR" rev-parse "$REMOTE/$branch" 2>/dev/null) || { touch "${j%.json}.tried"; return 0; }
+  # what finish_fix needs from the PR as it was when the fix was made
+  pr=$(jq -c '{head, cr_body_issues:(.cr_body_issues // ""),
+    threads:[.threads[]? | {id, path, reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
+  res=$(jq -c '.result // null' <<<"$out")
+  if [[ $rh == "$commit" ]]; then    # The push happened but the record was not finished (crash): do not push or reply twice.
+    ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD" 2>/dev/null) || ahead=1
+    log "  its commits are already on $branch; finishing without pushing"
+    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" 1
+  elif [[ $rh == "$head" ]]; then
+    if ! git -C "$WT_DIR" am -q --3way "$p" >/dev/null 2>&1; then
+      git -C "$WT_DIR" am --abort 2>/dev/null; shelve_unpushed "$j" "$p" "$repo" "it no longer applies to $branch"; return 1
+    fi
+    # A base-merge patch carries the base's own changes: check the result against the base it
+    # merged (base_sha), not the branch head, or upstream .github changes would shelve it every time.
+    prot=$head
+    [[ $res == null && -n $(jq -r '.base_sha // ""' <<<"$out") ]] && prot=$(jq -r .base_sha <<<"$out")
+    bad=$(protected_touched "$WT_DIR" "$prot")
+    [[ -n $bad ]] && { shelve_unpushed "$j" "$p" "$repo" "it touches protected paths ($(tr '\n' ' ' <<<"$bad"))"; return 1; }
+    ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD")
+    push_wt "$repo" "$branch"; rc=$?
+    if (( rc == 1 )); then   # still can't push: keep the original pair, drop push_wt's new copy
+      [[ -n $UNPUSHED ]] && rm -f "$UNPUSHED"; touch "${j%.json}.tried"; return 0
+    fi
+    if (( rc == 2 )); then   # a credential in the patch: keep the pair, tell the owner
+      mkdir -p "$STATE/blocked"; mv -f "$j" "$p" "$STATE/blocked/"; rm -f "${j%.json}.tried"
+      add_label "$repo" "$n" "$LABEL-needs-human" "a replayed fix looked like it contained a credential"
+      return 0
+    fi
+    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead"
+  else
+    shelve_unpushed "$j" "$p" "$repo" "the branch moved since the fix (now ${rh:0:8}, saved ${head:0:8})"; return 1
+  fi
+  mkdir -p "$STATE/unpushed/done"; mv -f "$j" "$p" "$STATE/unpushed/done/"; rm -f "${j%.json}.tried"
+  return 0
+}
+
 replay_unpushed() {
   [[ -e $HERE/PAUSE ]] && return 1
-  local j p out repo base issue branch busy bad rc
+  local j p out repo base issue branch busy bad rc kind
   busy=$(jq -r '.data.search.nodes[].repository.name' "$STATE/prs.raw.json" 2>/dev/null)
-  shelve() { # <why>: keep the files for the owner, stop replaying them
-    mkdir -p "$STATE/unpushed/stale"; mv -f "$j" "$p" "$STATE/unpushed/stale/"; rm -f "${j%.json}.tried"
-    log "  not replaying $(basename "$p"): $1 (moved to state/unpushed/stale)"
-    notify normal "pr-autopilot: saved work not published" "$repo: $1. The commits are in $STATE/unpushed/stale/$(basename "$p")" "shelved $p"
-  }
+  shelve() { shelve_unpushed "$j" "$p" "$repo" "$1"; }   # <why>: keep the files for the owner
   while read -r j; do
     [[ -n $j ]] || continue
     p=${j%.json}.patch; [[ -f $p ]] || continue
-    out=$(cat "$j"); repo=$(jq -r .repo <<<"$out"); base=$(jq -r .base <<<"$out")
-    $GREP -qxF -- "$repo" <<<"$busy" && continue   # one bot PR per repo at a time
+    out=$(cat "$j"); repo=$(jq -r .repo <<<"$out"); kind=$(jq -r '.kind // "discovery"' <<<"$out")
     [[ -n $(find "${j%.json}.tried" -mmin -360 2>/dev/null) ]] && continue   # its push failed <6h ago
-    if [[ -n $(find "$j" -mmin +$((REPLAY_DAYS * 1440))) ]]; then shelve "older than $REPLAY_DAYS days"; continue; fi
+    if [[ -n $(find "$j" -mmin +$((REPLAY_DAYS * 1440))) ]]; then
+      if [[ $kind == fix ]]; then shelve_unpushed "$j" "$p" "$repo" "older than $REPLAY_DAYS days"
+      else shelve "older than $REPLAY_DAYS days"; fi
+      continue
+    fi
+    if [[ $kind == fix ]]; then replay_fix "$j" "$p" "$out" && return 0; continue; fi
+    base=$(jq -r .base <<<"$out")
+    $GREP -qxF -- "$repo" <<<"$busy" && continue   # one bot PR per repo at a time
     issue=$(jq -r '.issue_number // 0' <<<"$out")
     if [[ $issue != 0 && $issue != null ]] &&
        [[ $(gh issue view "$issue" -R "$OWNER/$repo" --json state --jq .state 2>/dev/null) == CLOSED ]]; then
@@ -2443,9 +2657,9 @@ trials_db() { local d; d=$(cat "$MODEL_TRIALS" 2>/dev/null); [[ -n $d ]] || d='{
 
 # agy_models: the models the bot's own agy login offers (agy-login), listed inside its sandbox
 agy_models() {
-  command -v agy >/dev/null && [[ -d $AGENT_DATA/keyrings ]] || return 0
+  command -v agy >/dev/null && [[ -d $AGENT_ROOT/agy/data/keyrings ]] || return 0
   ( t="$STATE/agy-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
-    agent_config; sandbox_for "$t" || exit 0
+    agent_config; sandbox_for "$t" agy || exit 0
     run_timed 90s "${SANDBOX[@]}" --setenv XDG_RUNTIME_DIR /tmp/rt -- "${EGRESS_RUN[@]}" "${AGY_KEYRING[@]}" agy models </dev/null 2>/dev/null |
       awk -F'\t' '$1 ~ /^[a-z0-9][a-z0-9.-]+$/ && NF >= 2 { print "agy:" $1 }' )
 }
@@ -2457,7 +2671,7 @@ list_free_models() {
              command -v kilo >/dev/null && timeout 60 kilo models 2>/dev/null | $GREP -E '(:|/)free$' | sed 's/^/kilo:/'
              agy_models
              # vibe: Mistral's free API tier; one model (the CLI's default), only once a key is set
-             command -v vibe >/dev/null && [[ -s $STATE/agent-home/.vibe/.env ]] && echo vibe:mistral-medium-3.5; } | sort -u)
+             command -v vibe >/dev/null && [[ -s $AGENT_ROOT/vibe/home/.vibe/.env ]] && echo vibe:mistral-medium-3.5; } | sort -u)
     if [[ -n $new ]]; then
       [[ -s $f ]] && added=$(comm -13 "$f" <(printf '%s\n' "$new"))
       printf '%s\n' "$new" > "$f.new.$$" && mv "$f.new.$$" "$f"
@@ -2708,7 +2922,7 @@ Run the tests again to confirm, then commit your fix with: git commit -am "Fix s
   # grade: the model's code against the ORIGINAL tests, in the sandbox (its code is untrusted)
   if [[ $task == easy ]]; then cp -P "$t/calc.py" "$g/calc.py" 2>/dev/null; else cp -rP "$t/shop" "$g/" 2>/dev/null; fi   # -P: a symlink is copied as a link, never followed out of the trial dir
   git -C "$t" show "$base:$tfile" > "$g/$tfile"
-  res=""; sandbox_for "$g" && res=$(timeout 120 "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" python3 -m pytest -q -p no:cacheprovider </dev/null 2>&1 | tail -n 3)
+  res=""; sandbox_for "$g" none && res=$(timeout 120 "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" python3 -m pytest -q -p no:cacheprovider </dev/null 2>&1 | tail -n 3)
   [[ $res =~ ([0-9]+)\ passed ]] && passed=${BASH_REMATCH[1]}
   [[ $res =~ [0-9]+\ passed && ! $res =~ failed|error ]] && TT_PASS=true
   # JSON only after a follow-up ("you ended without the result") is worth less: 2026-11-09 dots-3 needed one
@@ -2969,6 +3183,9 @@ config_errors() {
   if [[ -n ${DIGEST_HOUR:-} ]]; then
     [[ $DIGEST_HOUR =~ ^[0-9]{1,2}$ ]] && (( 10#$DIGEST_HOUR <= 23 )) || echo "DIGEST_HOUR is \"$DIGEST_HOUR\", not an hour (0-23)"
   fi
+  # PROTECTED_PATHS is the merge guard's regex: a broken one must stop the bot, not protect nothing
+  x=${PROTECTED_PATHS-}; [[ -n $x ]] || echo "PROTECTED_PATHS is not set"
+  [[ -n $x ]] && { printf x | $GREP -qE -- "$x" 2>/dev/null; (( $? == 2 )) && echo "PROTECTED_PATHS is not a valid regex"; }
   return 0
 }
 
@@ -3084,7 +3301,7 @@ doctor() {
   if (( ${x:-0} == 0 )); then d_ok "no script errors in the last tick"; else d_fail "$x script error(s) in the last tick: $STATE/tick.stderr"; fi
   [[ -e $HERE/PAUSE ]] && d_warn "PAUSE file present: no agent runs (rm PAUSE to resume)"
   # secrets: readable by you alone
-  for f in "$CLAUDE_TOKEN_FILE" "$SIGN_KEY" "$STATE/agent-home/.vibe/.env" "$NTFY_TOPIC_FILE"; do
+  for f in "$CLAUDE_TOKEN_FILE" "$SIGN_KEY" "$AGENT_ROOT/vibe/home/.vibe/.env" "$NTFY_TOPIC_FILE"; do
     [[ -e $f ]] || continue
     [[ $(stat -c %a "$f") =~ ^[0-7]00$ ]] || d_fail "${f#"$HERE"/} is readable by others (chmod 600)"
   done
@@ -3107,7 +3324,7 @@ doctor() {
   $GREP -qE '^ *NTFY_TOPIC=.*[A-Za-z0-9]' "$HERE/config.sh" 2>/dev/null && d_warn "config.sh holds the ntfy topic, and config.sh is committed: move it out with ./autopilot.sh set-ntfy-topic"
   n=$(find "$STATE/ntfy-queue" -name '*.json' 2>/dev/null | wc -l)
   (( n > 0 )) && d_warn "$n phone alert(s) not delivered yet (resent each tick)"
-  n=$(find "$STATE/unpushed" -maxdepth 1 -name '*.patch' 2>/dev/null | wc -l)
+  n=$(unpushed_count)
   (( n > 0 )) && d_warn "$n finished change(s) waiting to be pushed again (state/unpushed)"
   n=$(df -Pm "$HERE" | awk 'NR == 2 {print $4}')
   if (( n < 500 )); then d_fail "only $n MB of disk left"; elif (( n < 3000 )); then d_warn "only $n MB of disk left"; else d_ok "disk space: $(( n / 1024 )) GB free"; fi
@@ -3225,7 +3442,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
   agy-login) # sign agy in for the bot only, inside its sandbox (your own agy login is not used or touched)
     command -v agy >/dev/null || { echo "agy is not installed"; exit 1; }
     t="$STATE/agy-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
-    agent_config; sandbox_for "$t" "" net || { echo "sandbox setup failed"; exit 1; }
+    agent_config; sandbox_for "$t" agy net || { echo "sandbox setup failed"; exit 1; }
     sb=(); for a in "${SANDBOX[@]}"; do [[ $a == --new-session ]] || sb+=("$a"); done   # keep the terminal
     if (( $# > 1 )); then shift; "${sb[@]}" --setenv XDG_RUNTIME_DIR /tmp/rt -- "${AGY_KEYRING[@]}" agy "$@"; exit $?; fi
     echo "Starting agy inside the bot's sandbox. Sign in with the Google account the bot should use"
@@ -3235,17 +3452,17 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     if "${SANDBOX[@]}" --setenv XDG_RUNTIME_DIR /tmp/rt -- "${AGY_KEYRING[@]}" timeout 60 agy models 2>&1 | tee /dev/stderr | $GREP -qi 'sign in'; then
       echo "Not signed in yet - run ./autopilot.sh agy-login again."; exit 1
     fi
-    echo "OK: the bot's agy is signed in (stored in $AGENT_DATA/keyrings, only the bot uses it)." ;;
+    echo "OK: the bot's agy is signed in (stored in $AGENT_ROOT/agy/data/keyrings, only the bot uses it)." ;;
   set-mistral-key) # save a Mistral API key for the bot's vibe (bot-only copy) and test it in the sandbox
     command -v vibe >/dev/null || { echo "vibe is not installed"; exit 1; }
     echo "Paste the Mistral API key (console.mistral.ai > API keys; input is hidden), then press Enter:"
     IFS= read -rs tok; echo
     [[ $tok =~ ^[A-Za-z0-9_-]{24,96}$ ]] || { echo "That doesn't look like a Mistral API key. Nothing saved."; exit 1; }
-    f="$STATE/agent-home/.vibe/.env"; mkdir -p "${f%/*}"
+    f="$AGENT_ROOT/vibe/home/.vibe/.env"; mkdir -p "${f%/*}"
     (umask 077; printf 'MISTRAL_API_KEY=%s\n' "$tok" > "$f.new") && mv "$f.new" "$f"; unset tok
     echo "Saved to $f (only you and the bot's sandbox can read it). Testing it inside the sandbox (one tiny call)..."
     t="$STATE/vibe-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
-    agent_config; sandbox_for "$t" || { echo "sandbox setup failed"; exit 1; }
+    agent_config; sandbox_for "$t" vibe || { echo "sandbox setup failed"; exit 1; }
     if "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" timeout 120 vibe -p "Reply with just: ok" --output text --max-turns 1 --trust 2>&1 | tee /dev/stderr | $GREP -qiE '\bok\b'; then
       echo "OK: the bot's vibe works."
     else echo "The test call did not answer ok (see above). Check the key, or that the free plan is active."; exit 1; fi ;;
@@ -3267,8 +3484,9 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
   signing-key) signing_key ;;   # make (once) and show the bot's commit signing key
   cleanup) rm -f "$STATE/housekeep"; housekeeping; echo "done (see $(log_file))" ;;   # run the daily disk cleanup now
   mwg-dismiss) shift; mwg_dismiss_cli "$@" ;;   # mwg-dismiss <repo> <file> <ruleId> [guideId] [reason]; writes $MWG_DISMISSED
+  migrate-agents) shift; migrate_agents "$@" ;;   # move the old shared agent dirs to/from the per-agent layout (--revert)
   notify-test) notify normal "pr-autopilot: test notification" "Notifications work. $(date '+%F %T')" "test-$(date +%s)" ;;
-  *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key|mwg-dismiss]"; exit 2 ;;
+  *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key|mwg-dismiss|migrate-agents]"; exit 2 ;;
 esac
 }
 # ---------------------------------------------------------------------------
@@ -3282,12 +3500,12 @@ MWG_BIN="${MWG_BIN:-$MWG_TOOLS/node_modules/.bin/modern-web-guidance}"
 MWG_DISMISSED="${MWG_DISMISSED:-$STATE/mwg-dismissed.json}"
 mwg_version=1.0.2   # pinned; host install: npm install --prefix "$MWG_TOOLS" modern-web-guidance@$mwg_version
 
-# Run MWG inside bubblewrap. Real sandbox_for <dir> [name] [mode] populates SANDBOX=(); it does NOT exec.
+# Run MWG inside bubblewrap. Real sandbox_for <dir> <agent|none> [mode] populates SANDBOX=(); it does NOT exec.
 # 'net' mode avoids starting an egress proxy; --share-net is then removed so MWG runs OFFLINE;
 # EGRESS_RUN=() (no egress shim); $MWG_TOOLS bound read-only. Pinned binary; never npx @latest.
 mwg_sandbox() { # <worktree> <mwg args...>
   local wt=$1; shift
-  sandbox_for "$wt" mwg net || return 1
+  sandbox_for "$wt" none net || return 1
   local x filtered=()
   for x in "${SANDBOX[@]}"; do [[ $x == --share-net ]] || filtered+=("$x"); done   # restore network isolation
   SANDBOX=("${filtered[@]}")
