@@ -143,7 +143,7 @@ SECRET_RE='\b(gh[opusr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|sk-ant-[A-
 CLAUDE_TOKEN_FILE="$STATE/claude-token"
 known_secrets() { # one per line; never logged
   { gh auth token 2>/dev/null; echo
-    for f in "$HOME"/.local/share/{opencode,kilo}/auth.json "$HOME/.claude/.credentials.json"; do
+    for f in "$HOME"/.local/share/{opencode,kilo}/auth.json "$AGENT_ROOT/kilo/data/kilo/auth.json" "$HOME/.claude/.credentials.json"; do
       [[ -f $f ]] && jq -r '.. | strings' "$f" 2>/dev/null
     done
     [[ -f $CLAUDE_TOKEN_FILE ]] && cat "$CLAUDE_TOKEN_FILE"; echo
@@ -401,20 +401,52 @@ agent_reset_for_repo() {
   # files. Check it before the same-repo shortcut, or an interrupted switch would start the agent
   # with a half-cleared home.
   [[ -e $keep ]] && { log "  agent reset: $keep is left over from a failed reset; keeping it, not resetting"; return 1; }
+  mkdir -p -m700 -- "$AHOME" "$ACACHE" || return 1
   [[ $old == "$repo" ]] && return 0
   mkdir -p -m700 "$keep" || return 1
+  local cur p ok parts left
   for rel in "${AGENT_KEEP_FILES[@]}"; do
+    # A repo test runs as the same user, so it can leave a symlink at a kept path pointing to a
+    # host file the sandbox hides. cp would follow it and the next sandbox would get the bytes.
+    # Walk the path no-follow: preserve only regular files whose every parent is a real directory.
+    [[ $rel == /* || $rel == *..* ]] && continue
+    cur=$AHOME ok=1
+    IFS=/ read -r -a parts <<< "$rel"
+    for p in "${parts[@]}"; do cur+=/$p; [[ -L $cur ]] && { ok=0; break; }; done
+    if (( ! ok )); then log "  agent reset: not preserving $rel: it is (or goes through) a symlink"; continue; fi
     [[ -f $AHOME/$rel ]] || continue
     mkdir -p -- "$keep/$(dirname "$rel")" && cp -p -- "$AHOME/$rel" "$keep/$rel" || {
       log "  agent reset: couldn't preserve $rel; not clearing $AHOME"; rm -rf -- "$keep"; return 1; }
   done
   [[ -d $AHOME || -d $ACACHE ]] && chmod -R u+w -- "$AHOME" "$ACACHE" 2>/dev/null
   find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null
-  # fail closed: never start repo B with repo A's files still visible
-  [[ -z $(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null) ]] || return 1
+  # fail closed: never start repo B with repo A's files still visible. A failed scan is not an
+  # empty directory, so check find's exit status, not just its output.
+  left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null) || {
+    log "  agent reset: couldn't verify $AHOME and $ACACHE are empty; not switching"; return 1; }
+  [[ -z $left ]] || return 1
   cp -a -- "$keep/." "$AHOME/" 2>/dev/null || { log "  agent reset: couldn't restore $keep into $AHOME; keeping the backup"; return 1; }
   rm -rf -- "$keep"
   write_atomic "$mark" "$repo"
+}
+# learn_seed <agent> <real data> <learn data> <real home> <learn home>: only what an agent needs to
+# run (its login and kept config), never its history. Learn mode allows every host, so the real
+# writable data must stay outside that sandbox.
+learn_seed() {
+  local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel
+  mkdir -p -m700 "$ld" "$lh" || return 1
+  case $ag in
+    opencode) [[ -f $rd/auth.json ]] && cp -pL -- "$rd/auth.json" "$ld/auth.json" ;;
+    kilo)     mkdir -p "$ld/kilo" "$ld/kilo-uts"
+              [[ -f $rd/kilo/auth.json ]] && cp -pL -- "$rd/kilo/auth.json" "$ld/kilo/auth.json"
+              [[ -f $rd/kilo-uts/production.keyring.sqlite ]] && cp -pL -- "$rd/kilo-uts/production.keyring.sqlite" "$ld/kilo-uts/" ;;
+    agy)      [[ -d $rd/keyrings ]] && { mkdir -p "$ld/keyrings" && cp -a -- "$rd/keyrings/." "$ld/keyrings/"; } ;;
+  esac
+  for rel in "${AGENT_KEEP_FILES[@]}"; do
+    [[ -f $rh/$rel && ! -L $rh/$rel ]] || continue
+    mkdir -p -- "$lh/$(dirname "$rel")" && cp -p -- "$rh/$rel" "$lh/$rel" || return 1
+  done
+  return 0
 }
 agent_config() {
   local rules perm a
@@ -543,7 +575,9 @@ EGRESS_PORT=8899          # the port inside each sandbox's own network namespace
 EGRESS_DEPS_PORT=8898     # host port of the dependency installs' proxy (registries only), see egress_deps_up
 AGENT_PROXY_PORT_BASE=8910 # host ports of the agents' own proxies: one per agent, never shared
 AGENT_PROXY_SOCK=         # the socket agent_proxy_start made, for the sandbox being built
-AGENT_LEARN=${AGENT_LEARN:-0}   # 1: log every host an agent asks for, deny nothing (learn-hosts)
+AGENT_LEARN=0   # 1 only while learn-hosts runs: log every host an agent asks for, deny nothing.
+                # Never read from the environment: an inherited AGENT_LEARN=1 would silently turn
+                # a production run into allow-everything logging.
 EGRESS_SHIM='socat TCP-LISTEN:8899,fork,bind=127.0.0.1 UNIX-CONNECT:"$EGRESS_SOCK" 3<&- 2>/dev/null &
 for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/8899) 2>/dev/null && break; sleep 0.05; done
 exec "$@"'
@@ -687,12 +721,20 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   elif [[ $ag == none ]]; then home="$STATE/scratch/home"; cache="$STATE/scratch/cache"; cfg=$AGENT_CFG; data="$STATE/scratch/data"
   else
     agent_dirs "$ag" || return 1
-    home=$AHOME; cache=$ACACHE; cfg=$AGENT_CFG; data=$ADATA
+    if (( AGENT_LEARN )); then
+      # Learning allows every host, so it must not hand an agent its real session history or
+      # writable production state: a scratch home/cache/data with only the login material copied.
+      home="$STATE/egress-learn/state/$ag/home"; cache="$STATE/egress-learn/state/$ag/cache"; data="$STATE/egress-learn/state/$ag/data"
+      cfg=$AGENT_CFG
+      learn_seed "$ag" "$ADATA" "$data" "$AHOME" "$home" || return 1
+    else
+      home=$AHOME; cache=$ACACHE; cfg=$AGENT_CFG; data=$ADATA
+    fi
   fi
   common=$(git -C "$d" rev-parse --path-format=absolute --git-common-dir) || return 1
   gd=$(git -C "$d" rev-parse --path-format=absolute --git-dir) || return 1
   mkdir -p "$home" "$cache" "$cfg" "$data"
-  [[ $mode == deps || $ag == none ]] || agent_reset_for_repo "$ag" "$d" || return 1
+  [[ $mode == deps || $ag == none || $AGENT_LEARN == 1 ]] || agent_reset_for_repo "$ag" "$d" || return 1
   EGRESS_RUN=()
   SANDBOX=(bwrap --die-with-parent --new-session --unshare-all --clearenv
     --setenv DISABLE_AUTOUPDATER 1 --setenv DISABLE_UPDATES 1
@@ -852,7 +894,12 @@ free_stuck() {
     | length - ((indices(false) | last) // -1) - 1 >= $n' "$1" 2>/dev/null | $GREP -qx true
 }
 free_signed_out() { # <out.jsonl>: the provider said "sign up"/"not signed in": a login, not a rate limit
-  $GREP -qiE 'sign up for free|need to sign up|not signed in|run .?kilo auth login' "$1" "${1%.jsonl}.err" 2>/dev/null
+  # Only provider error events: a signed-in run can print these words in tool output or its own
+  # text, and a false match would bench the whole kilo lane until a probe passes.
+  local re='sign up for free|need to sign up|not signed in|run .?kilo auth login'
+  jq -r 'select(.type == "error") | .error | tostring' "$1" 2>/dev/null | $GREP -qiE "$re" && return 0
+  # stderr: only the CLI's own auth instruction, not whatever a tool printed there
+  $GREP -qiE 'run .?kilo auth login' "${1%.jsonl}.err" 2>/dev/null
 }
 kilo_login_probe() { # inside a kilo sandbox: 0 signed in, 1 signed out, 2 couldn't tell
   local out n
@@ -2649,6 +2696,7 @@ tick_stderr_restore() { # close the tee pipe so its output is fully flushed befo
 }
 tick() {
   exec 9>"$STATE/lock"; flock -n 9 || { log "previous tick still running"; exit 0; }
+  TICK_LOCKED=1
   IN_FLIGHT_SCANNED=; IN_FLIGHT_DISC_DAY=
   on_tick_abort() {
     local apid; apid=$(cat "$STATE/active-pid" 2>/dev/null)
@@ -2848,10 +2896,15 @@ learn_hosts() { # run the selftest behind logging proxies, then print each agent
   trap learn_proxy_stop EXIT
   trap 'exit 130' INT TERM
   rm -rf "$STATE/egress-learn"
-  AGENT_LEARN=1 selftest
-  [[ -s $CLAUDE_TOKEN_FILE ]] && AGENT_LEARN=1 probe_usage >/dev/null
+  AGENT_LEARN=1   # diagnostic routing is chosen here, and nowhere else
+  local old_mark=${KILO_LOGIN_MARK:-}
+  KILO_LOGIN_MARK="$STATE/egress-learn/kilo-signed-out"   # a learn run never benches the real lane
+  selftest
+  [[ -s $CLAUDE_TOKEN_FILE ]] && probe_usage >/dev/null
   for a in opencode kilo agy vibe claude; do learn_decl "$a"; done
   learn_proxy_stop
+  KILO_LOGIN_MARK=$old_mark
+  AGENT_LEARN=0
   trap - EXIT INT TERM
   return 0
 }
@@ -3524,7 +3577,7 @@ doctor() {
   else d_warn "no Claude token: only free models work (./autopilot.sh set-claude-token)"; fi
   # free agents' logins, as their sandboxes see them
   if command -v kilo >/dev/null; then
-    if [[ -f $KILO_LOGIN_MARK ]]; then d_fail "kilo is signed out in its sandbox (probe $(cat "$KILO_LOGIN_MARK")): log in, then ./autopilot.sh selftest"
+    if [[ -f $KILO_LOGIN_MARK ]]; then d_fail "kilo is signed out in its sandbox (probe $(cat "$KILO_LOGIN_MARK")): run ./autopilot.sh kilo-login, then selftest"
     elif [[ -s $AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite ]]; then d_ok "kilo's sandbox login: ok (last probe)"
     else d_warn "kilo's sandbox login was never probed (./autopilot.sh selftest)"; fi
   fi
@@ -3534,7 +3587,7 @@ doctor() {
     if (( n <= 48 )); then d_ok "plan usage last read $n h ago"
     else d_warn "plan usage last read $n h ago (it is read before each Claude run; none has run since)"; fi
   else d_warn "no plan usage reading yet"; fi
-  apply_free_ranking; n=0; x=0
+  model_refresh apply_free_ranking; n=0; x=0
   for t in "${FREE_AGENTS[@]}"; do command -v "${t%%:*}" >/dev/null || continue; n=$((n + 1)); free_ready "$t" && x=$((x + 1)); done
   if (( n == 0 )); then d_warn "no free agent is installed: every task goes to Claude"
   elif (( x == 0 )); then d_warn "all $n free models in use are cooling down or at the agy daily cap"
@@ -3596,7 +3649,7 @@ set_ntfy_topic() {
 }
 
 show_status() {
-  apply_free_ranking
+  model_refresh apply_free_ranking
   echo "Version: $(bot_version)   (install.sh tags each install; roll back with: install.sh --rollback fixN)"
   echo "Claude runs today: $(runs_today)/$MAX_RUNS_PER_DAY   discoveries today: $(discoveries_today)/$MAX_DISCOVERIES_PER_DAY   PAUSE: $([[ -e $HERE/PAUSE ]] && echo on || echo off)   Claude hours: ${WINDOW_START}:00-${WINDOW_END}:00"
   echo "agy runs today: $(agy_runs_today)/$AGY_DAILY_MAX"
@@ -3642,6 +3695,16 @@ show_status() {
 lock_cli() { # a CLI command that builds sandboxes shares the agents' dirs with a tick: serialize them
   exec 9>"$STATE/lock"
   flock -n 9 || { echo "a tick or another sandbox run is in progress; try again when it finishes"; exit 1; }
+  TICK_LOCKED=1
+}
+# model_refresh <command...>: listing models can start an agy sandbox, which resets agy's shared
+# home. A tick (or a locked CLI command) already serializes that; anything else takes the tick lock
+# just around the refresh, or keeps the cached list when a tick is running.
+model_refresh() {
+  if [[ -n ${TICK_LOCKED:-} ]]; then "$@"; return; fi
+  exec 8>"$STATE/lock" || return 0
+  if flock -n 8; then "$@"; local rc=$?; flock -u 8; exec 8>&-; return $rc; fi
+  exec 8>&-; return 0
 }
 main() {
 case "${1:-tick}" in
@@ -3652,7 +3715,7 @@ case "${1:-tick}" in
   status) show_status ;;
   doctor) doctor ;;
   version) bot_version ;;
-  models) show_models ;;
+  models) lock_cli; show_models ;;
   trial)  # trial [agent:model ...|all|new]: try free models on the trial task now (free; no Claude)
     lock_cli; shift; case ${1:-new} in
       all) mapfile -t specs < <(list_free_models) ;;
@@ -3680,6 +3743,22 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
       echo "Not signed in yet - run ./autopilot.sh agy-login again."; exit 1
     fi
     echo "OK: the bot's agy is signed in (stored in $AGENT_ROOT/agy/data/keyrings, only the bot uses it)." ;;
+  kilo-login) # sign kilo in for the bot only, inside its sandbox (the bot's own account store)
+    command -v kilo >/dev/null || { echo "kilo is not installed"; exit 1; }
+    t="$STATE/kilo-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
+    lock_cli; agent_config; sandbox_for "$t" kilo net || { echo "sandbox setup failed"; exit 1; }
+    sb=(); for a in "${SANDBOX[@]}"; do [[ $a == --new-session ]] || sb+=("$a"); done   # keep the terminal
+    if (( $# > 1 )); then shift; "${sb[@]}" -- kilo "$@"; exit $?; fi
+    echo "Starting kilo inside the bot's sandbox. Sign in with the account the bot should use"
+    echo "(open the link it shows in your browser), then quit kilo."
+    "${sb[@]}" -- kilo auth login
+    echo; echo "Checking the bot's kilo login..."
+    if kilo_login_probe; then
+      rm -f "$KILO_LOGIN_MARK"
+      echo "OK: the bot's kilo is signed in (stored in $AGENT_ROOT/kilo/data, only the bot uses it)."
+    else
+      echo "Not signed in yet - run ./autopilot.sh kilo-login again."; exit 1
+    fi ;;
   set-mistral-key) # save a Mistral API key for the bot's vibe (bot-only copy) and test it in the sandbox
     command -v vibe >/dev/null || { echo "vibe is not installed"; exit 1; }
     echo "Paste the Mistral API key (console.mistral.ai > API keys; input is hidden), then press Enter:"

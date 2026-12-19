@@ -844,12 +844,27 @@ if declare -F sandbox_for >/dev/null; then
     agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
     echo "$r $([[ -d $AGENT_ROOT/vibe/.keep ]] && echo kept || echo gone)"; rm -rf "$st" )
   eq "agents: a leftover .keep fails closed and is kept" "1 kept" "$(keep_blocks)"
+  # a kept path that is a symlink (a repo test can plant one) is never copied out of the sandbox
+  keep_symlink() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/home/.vibe" "$AGENT_ROOT/vibe/cache"
+    echo HOSTSECRET > "$st/host-secret"; ln -s "$st/host-secret" "$AGENT_ROOT/vibe/home/.vibe/.env"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $(grep -c HOSTSECRET "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null || echo 0)"
+    rm -rf "$st" )
+  eq "agents: a symlinked keep file is not followed out of the sandbox" "0 0" "$(keep_symlink)"
   # the sign-up 429 is a login reply, not a provider rate limit
   signed_out() ( f=$(mktemp --suffix=.jsonl)
     printf '%s\n' '{"type":"error","error":{"name":"APIError","data":{"message":"Sign up for free to continue and explore 500 other models.","statusCode":429}}}' > "$f"
     so=$(free_signed_out "$f" && echo yes || echo no); lim=$(free_limited "$f")
     echo "$so/${lim:-none}"; rm -f "$f" )
   eq "kilo: the sign-up 429 is classified signed-out, not provider-limited" "yes/none" "$(signed_out)"
+  # the same words in tool output or the agent's text are not a login reply
+  signed_out_tool() ( f=$(mktemp --suffix=.jsonl)
+    printf '%s\n' '{"type":"tool_use","part":{"tool":"bash","state":{"output":"test says: not signed in"}}}' \
+                  '{"type":"text","text":"the app printed not signed in"}' > "$f"
+    free_signed_out "$f" && echo yes || echo no; rm -f "$f" )
+  eq "kilo: 'not signed in' in tool output or text is not a login signal" "no" "$(signed_out_tool)"
   if command -v kilo >/dev/null; then
     benched() ( st=$(mktemp -d); STATE=$st; NOW=$(date +%s); KILO_LOGIN_MARK=$st/mark; mkdir -p "$st/agentcool"; : > "$KILO_LOGIN_MARK"
       eval "$(sed -n '/^free_ready() {/,/^}/p' "$SRC")"   # an earlier section stubs it
@@ -984,8 +999,9 @@ if declare -F sandbox_for >/dev/null; then
     CLAUDE_CFG_TEMPLATE=$STATE/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
     egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
     timeout() { shift; "$@"; }   # the box is a stub below, not a real sandbox
-    bwrap() { local prev= a cfg=; for a in "$@"; do [[ $prev == --bind && $a != "$CLAUDE_CFG_DIR" ]] && cfg=$a; prev=$a; done
-      echo wrote > "$cfg/probe-wrote"
+    bwrap() { local cfg= i; local -a a=("$@")
+      for ((i=0; i<${#a[@]}; i++)); do [[ ${a[i]} == --bind && ${a[i+2]:-} == "$CLAUDE_CFG_DIR" ]] && cfg=${a[i+1]}; done
+      echo wrote > "$cfg/probe-wrote" || return 1
       printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":1},"seven_day":{"utilization":0.2,"resetsAt":2}}}}\n'; }
     u=$(probe_usage 2>/dev/null)
     echo "$(jq -r .five <<<"$u") $(ls -A "$STATE/shm" | wc -l) $(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
@@ -1037,6 +1053,31 @@ learn_iso() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; AGENT_PROXY_PORT_BASE=191
   rm -rf "$st" )
 eq "egress: learn mode uses its own dir and port" "egress/opencode 19100
 egress-learn/opencode 19200" "$(learn_iso)"
+# learning allows every host, so it must run on isolated state holding only the login, never the
+# agent's real writable home/data (session history, bot credentials beyond the login)
+learn_state() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
+  egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+  repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
+  agent_dirs kilo; mkdir -p "$AHOME" "$ADATA/kilo" "$ADATA/kilo-uts"
+  echo HISTORY > "$ADATA/session.json"; echo LOGIN > "$ADATA/kilo/auth.json"
+  AGENT_LEARN=1 sandbox_for "$repo" kilo >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+  ld=$STATE/egress-learn/state/kilo/data
+  printf '%s %s %s\n' "$(cat "$ld/kilo/auth.json" 2>/dev/null)" \
+    "$([[ -e $ld/session.json ]] && echo leaked || echo clean)" \
+    "$(printf '%s\n' "${SANDBOX[@]}" | grep -cE "^($ADATA|$AHOME)(/|$)")"
+  rm -rf "$st" )
+eq "egress: learning gets isolated state with only the login" "LOGIN clean 0" "$(learn_state)"
+# the learn switch belongs to learn-hosts: never inherited from the environment
+has "learn: AGENT_LEARN starts at 0 (not from the environment)" 'AGENT_LEARN=0' "$(sed -n '/^AGENT_LEARN=/p' "$SRC")"
+has "learn: learn-hosts is the one place that turns it on" 'AGENT_LEARN=1' "$(sed -n '/^learn_hosts() {/,/^}/p' "$SRC")"
+# a model-list refresh that would build an agy sandbox waits for (or yields to) a running tick
+mf() ( st=$(mktemp -d); STATE=$st
+  eval "$(sed -n '/^model_refresh() {/,/^}/p' "$SRC")"
+  model_refresh echo ran
+  exec 9>"$st/lock"; flock -n 9
+  model_refresh echo ran-again
+  rm -rf "$st" )
+eq "cli: the model refresh runs unlocked and keeps the cached list while a tick holds the lock" "ran" "$(mf)"
 # a learned pattern must keep its regex escapes when pasted, and an agent that wasn't exercised
 # must not get an empty list (config_errors rejects it, and every tick then does no work)
 learn_decl_out() ( st=$(mktemp -d); STATE=$st
@@ -1673,6 +1714,14 @@ has "mwg pinned version mwg_version=1.0.2" 'mwg_version=1.0.2' "$(cat "$SRC")"
 has "mwg pinned binary MWG_BIN" 'MWG_BIN="${MWG_BIN:-$MWG_TOOLS/node_modules/.bin/modern-web-guidance}"' "$(cat "$SRC")"
 has "mwg read-only MWG_TOOLS" 'MWG_TOOLS="${MWG_TOOLS:-$HOME/.local/share/pr-autopilot-tools}"' "$(cat "$SRC")"
 has "secret_in intact" 'known_secrets' "$(sed -n '/^secret_in() {/,/^}/p' "$SRC")"
+# the bot's own kilo account store (file backend) is a credential source the scan must know
+ks_bot() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
+  mkdir -p "$HOME" "$AGENT_ROOT/kilo/data/kilo"; CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
+  echo '{"kilo":{"type":"oauth","access":"BOTKILO-TOKEN-123456"}}' > "$AGENT_ROOT/kilo/data/kilo/auth.json"
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  known_secrets | grep -c BOTKILO-TOKEN-123456; rm -rf "$st" )
+eq "secrets: the sandboxed kilo account store is scanned" "1" "$(ks_bot)"
+has "kilo-login CLI wired" "kilo-login) # sign kilo in" "$(cat "$SRC")"
 has "PROTECTED_PATHS intact" 'PROTECTED_PATHS' "$(cat "$T/../config.sh")"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"

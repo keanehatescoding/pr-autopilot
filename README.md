@@ -97,6 +97,8 @@ ntfy app. The topic is stored in `state/ntfy-topic`, outside the repo, because a
     ./autopilot.sh learn-hosts         # learn each agent's egress hosts behind a logging proxy; paste the reviewed list into config.sh
     ./autopilot.sh notify-test         # send a test notification
     ./autopilot.sh set-claude-token    # save the bot's Claude token (from `claude setup-token`) and test it
+    ./autopilot.sh kilo-login         # sign kilo in for the bot only, inside its sandbox (the bot's own account store)
+    ./autopilot.sh agy-login          # sign agy in for the bot only, inside its sandbox (the bot's own keyrings)
     ./autopilot.sh version             # the running install: fix31, fix31+2 (commits since), -dirty (uncommitted edits)
     tests/run.sh [new-autopilot.sh]    # free replay tests (saved real agent logs, sandbox config, secret scan); run before installing a change
     ./install.sh new.sh message.txt    # test, back up (state/autopilot.sh.bakN), swap in atomically, commit, tag fixN
