@@ -806,24 +806,57 @@ if declare -F sandbox_for >/dev/null; then
   eq "usage: no bot token, no probe" "" "$(probe_usage_notoken() ( STATE=$(mktemp -d); LOG=$STATE/log; CLAUDE_TOKEN_FILE=$STATE/none; probe_usage 2>/dev/null; rm -rf "$STATE" ); probe_usage_notoken)"
 else FAILS+=("fix63: sandbox_for missing"); fi
 
-# ---- fix65: free agents' sandboxes hide untracked .env files (their bash can read what their read tool can't)
+# ---- fix65 + itemC: free agents' sandboxes hide untracked secret-bearing files (their bash can
+# read what their read tool can't); Claude keeps them, its tests need .env
 if declare -F sandbox_for >/dev/null; then
   # env_masks <agent> <list|count>: the masked paths, or how many
   env_masks() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
                 git -C "$repo" config user.email t@t; git -C "$repo" config user.name t
-                echo SECRET > "$repo/.env"; echo x > "$repo/.env.local"; echo ex > "$repo/.env.example"
-                echo T=1 > "$repo/tracked.env"; git -C "$repo" add tracked.env; git -C "$repo" commit -qm init
+                for f in .env .env.local .npmrc .netrc server.pem credentials.json secrets.yml terraform.tfvars \
+                         sub/dir/secrets.yaml sub/dir/terraform.tfvars.json; do
+                  mkdir -p "$repo/$(dirname "$f")"; echo SECRET > "$repo/$f"
+                done
+                echo ex > "$repo/.env.example"
+                echo T=1 > "$repo/tracked.env"; echo K > "$repo/tracked.pem"
+                git -C "$repo" add tracked.env tracked.pem; git -C "$repo" commit -qm init
                 mkdir -p "$repo/node_modules/pkg"; echo x > "$repo/node_modules/pkg/.env"
                 egress_up() { return 0; }
                 sandbox_for "$repo" "$1" || { rm -rf "$repo"; return 0; }
                 if [[ $2 == count ]]; then printf '%s\n' "${SANDBOX[@]}" | grep -c -- '^/dev/null$'
                 else printf '%s\n' "${SANDBOX[@]}" | awk 'p{print; p=0} /^\/dev\/null$/{p=1}' | sed "s#^$repo/##"; fi
                 rm -rf "$repo" )
-  eq "env: a free agent's sandbox hides the 2 untracked env files" "2" "$(env_masks opencode count)"
-  has "env: .env is masked"                                         ".env" "$(env_masks opencode list)"
-  has "env: .env.local is masked"                                   ".env.local" "$(env_masks opencode list)"
-  eq "env: a tracked .env is not masked"                            "0" "$(env_masks opencode list | grep -c 'tracked\|example' )"
-  eq "env: Claude's sandbox adds no masks"                          "0" "$(env_masks claude count)"
+  m=$(env_masks opencode list)
+  for f in .env .env.local .npmrc .netrc server.pem credentials.json secrets.yml terraform.tfvars \
+           sub/dir/secrets.yaml sub/dir/terraform.tfvars.json; do
+    has "env: $f is masked" "$f" "$m"
+  done
+  eq "env: .env.example stays readable"        "0" "$(grep -c 'example' <<<"$m")"
+  eq "env: tracked files stay readable"        "0" "$(grep -cE 'tracked\.(env|pem)' <<<"$m")"
+  eq "env: node_modules is not walked"         "0" "$(grep -c node_modules <<<"$m")"
+  for a in kilo agy vibe; do
+    eq "env: $a masks the same untracked secrets" "$(env_masks opencode count)" "$(env_masks "$a" count)"
+  done
+  eq "env: Claude's sandbox adds no masks"     "0" "$(env_masks claude count)"
+  # bwrap mount points: only existing files are masked, and cleanup leaves nothing behind
+  env_placeholders() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents
+                mkdir -p "$STATE"; printf SECRET > "$repo/.npmrc"; egress_up() { return 0; }
+                sandbox_for "$repo" opencode >/dev/null || exit
+                n=${#SANDBOX_PLACEHOLDERS[@]}; cleanup_sandbox_placeholders
+                echo "$n $([[ -e $repo/.npmrc ]] && stat -c %s "$repo/.npmrc" || echo gone)"
+                rm -rf "$repo" )
+  eq "env: masking makes no placeholder" "0 6" "$(env_placeholders)"
+  # a 0-byte placeholder never reaches a commit (commit_leftovers excludes the same globs)
+  commit_placeholder() ( repo=$(mktemp -d); git -C "$repo" init -q; git -C "$repo" config user.email t@t; git -C "$repo" config user.name t
+                STATE=$repo/state; WT_DIR=$repo; TRAILER=T; log() { :; }
+                : > "$repo/.env"; echo real > "$repo/real.txt"
+                commit_leftovers "$repo" msg; git -C "$repo" show --name-only --format= HEAD; rm -rf "$repo" )
+  eq "env: a 0-byte placeholder is not committed" "real.txt" "$(commit_placeholder)"
+  # accepted limit: the mask list is built before the run, so a file the agent creates is visible to it
+  late_mask() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents
+                mkdir -p "$STATE"; egress_up() { return 0; }
+                sandbox_for "$repo" opencode >/dev/null || exit
+                : > "$repo/late.pem"; printf '%s\n' "${SANDBOX[@]}" | grep -c 'late\.pem'; rm -rf "$repo" )
+  eq "env: a file created during a run is not masked (accepted limit)" "0" "$(late_mask)"
 else FAILS+=("fix65: sandbox_for missing"); fi
 # ---- item3: with real bwrap, one agent's credentials are invisible from another agent's sandbox
 bwrap_works() { bwrap --unshare-all --clearenv --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \

@@ -36,7 +36,9 @@ The merge rule is the same whoever wrote the code.
 Every agent, Claude included, runs inside a **bubblewrap sandbox** (`sandbox_for`): they see only `/usr`, `/etc`,
 the worktree, the repo's git data (your clone's config, hooks and refs read-only) and read-only toolchains
 (`~/.local/bin`, uv's pythons/tools, pnpm, rustup). Your home folder, ssh keys, gh login, ~/.gitconfig, your
-`~/.claude` login and the bot's own files are invisible.
+`~/.claude` login and the bot's own files are invisible. Free agents also get untracked secret-bearing files in
+the worktree (`.env*`, keys, `.npmrc`, `.netrc`, credentials, ...) masked inside the sandbox
+(`LEFTOVER_SECRET_GLOBS`); Claude keeps them visible because its tests need `.env`.
 Claude logs in with the **bot's own token** (`state/claude-token`, made with `claude setup-token`; same plan, same
 budget gates). It is handed over on a file descriptor and scrubbed from the commands Claude runs. Without a token
 the Claude fallback is off (you get one notification) and free agents keep working. On top of that,

@@ -632,9 +632,11 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
       --setenv DISABLE_AUTOUPDATER 1)
   else
     # Free agents: the read tool denies *.env, but their bash commands (cat, sed, ...) don't, so hide
-    # the untracked env files under empty read-only copies. Tracked files stay visible: hiding one would
-    # make an agent's commit delete it. Claude's Read is not restricted this way (its tests need .env).
-    local f
+    # the untracked secret-bearing files (LEFTOVER_SECRET_GLOBS) under empty read-only copies. Tracked
+    # files stay visible: hiding one would make an agent's commit delete it. Claude's Read is not
+    # restricted this way (its tests need .env).
+    local f g names=()
+    for g in "${LEFTOVER_SECRET_GLOBS[@]}"; do names+=(-o -name "${g#\*\*/}"); done
     while IFS= read -r -d '' f; do
       # bwrap makes a 0-byte mount point on the host when the destination is missing; only ever
       # mask paths that really exist, and remember any placeholder we do have to make.
@@ -642,8 +644,7 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
       git -C "$d" ls-files --error-unmatch -z -- "$f" >/dev/null 2>&1 && continue
       sandbox_bind_hidden "$f" || return 1
     done < <(find "$d" \( -name .git -o -name node_modules -o -name .venv \) -prune -o \
-               \( -type f -o -type l \) \
-               \( -name '.env' -o -name '.env.*' \) ! -name '.env.example' -print0)
+               \( -type f -o -type l \) \( "${names[@]:1}" \) ! -name '.env.example' -print0)
   fi
 }
 
@@ -985,7 +986,7 @@ free_failed() {
 # The push scan only sees text it recognises, so a .netrc or a key file with no token prefix would pass it.
 LEFTOVER_SECRET_GLOBS=('**/.env' '**/.env.*' '**/*.env' '**/*.pem' '**/*.key' '**/*.p12' '**/*.pfx' '**/*.keystore'
   '**/id_rsa*' '**/id_ed25519*' '**/id_ecdsa*' '**/.netrc' '**/.npmrc' '**/.pypirc' '**/.git-credentials'
-  '**/credentials' '**/credentials.json' '**/*service-account*.json')
+  '**/credentials' '**/credentials.json' '**/*service-account*.json' '**/secrets.y*ml' '**/*.tfvars*')
 # is_protected <path>: does PROTECTED_PATHS cover it? Case-insensitive, and NUL-safe because a name
 # may hold a newline (git then quotes it unless the list is NUL-delimited). Fails closed: a bad
 # pattern or a grep error counts as protected. config_errors() rejects a pattern that doesn't compile.
