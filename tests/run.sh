@@ -765,6 +765,7 @@ if declare -F sandbox_for >/dev/null; then
                  agentcfg) printf '%s\n' "${SANDBOX[@]}" | grep -cFx -- "${AGENT_CFG:-/nonexistent-agent-cfg}" ;;   # exact args: a bind of it, not the excludes file under it
                  authjson) printf '%s\n' "${SANDBOX[@]}" | grep -c 'auth\.json' ;;
                  authowner) printf '%s\n' "${SANDBOX[@]}" | grep -oE 'local/share/[a-z]+/auth\.json' | cut -d/ -f3 | sort -u ;;
+                 kiloenv) envval KILO_ACCOUNT_BACKEND ;;
                  dirs) printf '%s\n' "${SANDBOX[@]}" | grep -xE -- "$AGENT_ROOT/$ag/(home|data|cache)" | sort -u | wc -l ;;
                  others) printf '%s\n' "${SANDBOX[@]}" | grep -E -- "^$AGENT_ROOT/" | grep -vE -- "^$AGENT_ROOT/$ag/" | wc -l ;;
                  legacy) printf '%s\n' "${SANDBOX[@]}" | grep -cE -- "^$STATE/(agent-home|agent-data|agent-cache)" ;;
@@ -799,7 +800,8 @@ if declare -F sandbox_for >/dev/null; then
     eq "agents: $a XDG_CACHE_HOME is its own cache"            "ok" "$(sb_check 0 "$a" "" cacheenv)"
   done
   eq "agents: opencode gets only its own auth.json" "opencode" "$(sb_check 0 opencode "" authowner)"
-  eq "agents: kilo gets only its own auth.json"     "kilo"     "$(sb_check 0 kilo "" authowner)"
+  eq "agents: kilo mounts no personal auth.json"    "0"        "$(sb_check 0 kilo "" authjson)"
+  eq "agents: kilo runs with its own file-based account store" "file" "$(sb_check 0 kilo "" kiloenv)"
   for a in agy vibe claude; do eq "agents: $a gets no auth.json" "0" "$(sb_check 0 "$a" "" authjson)"; done
   eq "agents: claude's config dir is a per-run copy" "$CLAUDE_CFG_DIR" "$(sb_check 0 claude "" cfgenv)"
   eq "agents: claude's config is bound into the sandbox" "yes" "$(sb_check 0 claude "" cfgbind)"
@@ -823,6 +825,34 @@ if declare -F sandbox_for >/dev/null; then
     rm -rf "$st" )
   eq "agents: a repo switch wipes home/cache but keeps vibe's key, config and agy's login" \
      "same=A A other=gone env=KEY cfg=POLICY login=LOGIN" "$(repo_switch)"
+  # kilo's login is in data (never wiped), and a token refreshed during a run is the real file
+  repo_switch_kilo() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    a=$st/a; b=$st/b; mkdir -p "$a" "$b"; git -C "$a" init -q; git -C "$b" init -q
+    sandbox_for "$a" kilo >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+    mkdir -p "$AGENT_ROOT/kilo/data/kilo" "$AGENT_ROOT/kilo/data/kilo-uts"
+    echo TOKEN1 > "$AGENT_ROOT/kilo/data/kilo/auth.json"; echo KEYRING > "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite"
+    sandbox_for "$b" kilo >/dev/null
+    echo TOKEN2 > "$AGENT_ROOT/kilo/data/kilo/auth.json"   # a refresh during a run writes the real file
+    sandbox_for "$a" kilo >/dev/null
+    printf '%s %s\n' "$(cat "$AGENT_ROOT/kilo/data/kilo/auth.json")" "$(cat "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite")"
+    rm -rf "$st" )
+  eq "agents: kilo's login survives the wipe and a refresh persists" "TOKEN2 KEYRING" "$(repo_switch_kilo)"
+  # the sign-up 429 is a login reply, not a provider rate limit
+  signed_out() ( f=$(mktemp --suffix=.jsonl)
+    printf '%s\n' '{"type":"error","error":{"name":"APIError","data":{"message":"Sign up for free to continue and explore 500 other models.","statusCode":429}}}' > "$f"
+    so=$(free_signed_out "$f" && echo yes || echo no); lim=$(free_limited "$f")
+    echo "$so/${lim:-none}"; rm -f "$f" )
+  eq "kilo: the sign-up 429 is classified signed-out, not provider-limited" "yes/none" "$(signed_out)"
+  if command -v kilo >/dev/null; then
+    benched() ( st=$(mktemp -d); STATE=$st; NOW=$(date +%s); KILO_LOGIN_MARK=$st/mark; mkdir -p "$st/agentcool"; : > "$KILO_LOGIN_MARK"
+      eval "$(sed -n '/^free_ready() {/,/^}/p' "$SRC")"   # an earlier section stubs it
+      a=$(free_ready kilo:kilo/kilo-auto/free && echo ready || echo benched)
+      rm -f "$KILO_LOGIN_MARK"
+      b=$(free_ready kilo:kilo/kilo-auto/free && echo ready || echo benched)
+      echo "$a $b"; rm -rf "$st" )
+    eq "kilo: a signed-out marker benches the lane until a probe passes" "benched ready" "$(benched)"
+  fi
   has "agents: an empty agent name fails closed"   "sandbox_for failed" "$(sb_check 0 "" "" share)"
   has "agents: an unknown agent name fails closed" "sandbox_for failed" "$(sb_check 0 bogus "" share)"
   has "egress: claude's allowlist names its model API" 'api\.anthropic\.com' "$(printf '%s\n' "${AGENT_HOSTS_CLAUDE[@]}")"
@@ -971,6 +1001,7 @@ eq "claude: no run resumes an old session" "0" "$(printf '%s\n%s\n' "$(sed -n '/
 if declare -F agent_proxy_start >/dev/null && command -v tinyproxy >/dev/null && command -v socat >/dev/null; then
   # a changed allowlist restarts that agent's proxy only
   proxy_restart() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; AGENT_PROXY_PORT_BASE=$(( 20000 + RANDOM % 20000 ))
+    trap 'for p in "$st"/*/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$st"' EXIT
     agent_hosts() { case $1 in opencode) echo '^one\.example$' ;; kilo) echo '^two\.example$' ;; esac; }
     agent_proxy_start opencode >/dev/null 2>&1 || { echo start-failed; return 0; }
     agent_proxy_start kilo >/dev/null 2>&1 || { echo start-failed; return 0; }
@@ -978,13 +1009,11 @@ if declare -F agent_proxy_start >/dev/null && command -v tinyproxy >/dev/null &&
     agent_hosts() { case $1 in opencode) echo '^three\.example$' ;; kilo) echo '^two\.example$' ;; esac; }
     agent_proxy_start opencode >/dev/null 2>&1
     o2=$(cat "$STATE/egress/opencode/tinyproxy.pid"); k2=$(cat "$STATE/egress/kilo/tinyproxy.pid")
-    echo "opencode=$([[ $o1 != $o2 ]] && echo restarted || echo kept) kilo=$([[ $k1 == $k2 ]] && echo kept || echo restarted)"
-    kill "$o2" "$k2" 2>/dev/null
-    kill "$(cat "$STATE/egress/opencode/socat.pid")" "$(cat "$STATE/egress/kilo/socat.pid")" 2>/dev/null
-    rm -rf "$st" )
+    echo "opencode=$([[ $o1 != $o2 ]] && echo restarted || echo kept) kilo=$([[ $k1 == $k2 ]] && echo kept || echo restarted)" )
   eq "egress: an allowlist change restarts only that agent's proxy" "opencode=restarted kilo=kept" "$(proxy_restart)"
   # a peer's host, a raw IP and GitHub are refused with 403 (filtered), never 502 (upstream tried)
   peer_refusal() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; port=$(( 20000 + RANDOM % 20000 ))
+    trap 'for p in "$st"/*/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$st"' EXIT
     AGENT_PROXY_PORT_BASE=$port
     agent_hosts() { case $1 in opencode) echo '^allowed\.example$' ;; kilo) echo '^peer\.example$' ;; esac; }
     agent_proxy_start opencode >/dev/null 2>&1 || { echo no-proxy; return 0; }
@@ -992,11 +1021,28 @@ if declare -F agent_proxy_start >/dev/null && command -v tinyproxy >/dev/null &&
       printf 'CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' "$1" "$1" >&3
       local line=; read -r -t 5 line <&3; exec 3>&-
       sed -nE 's/.* ([0-9]{3}) .*/\1/p' <<<"$line"; }
-    echo "peer=$(code peer.example) ip=$(code 1.2.3.4) github=$(code github.com)"
-    kill "$(cat "$STATE/egress/opencode/tinyproxy.pid")" "$(cat "$STATE/egress/opencode/socat.pid")" 2>/dev/null
-    rm -rf "$st" )
+    echo "peer=$(code peer.example) ip=$(code 1.2.3.4) github=$(code github.com)" )
   eq "egress: a peer's host, a raw IP and GitHub get 403, not 502" "peer=403 ip=403 github=403" "$(peer_refusal)"
 else echo "skip: proxy integration tests (tinyproxy or socat unavailable)"; fi
+# learn mode must never rewrite the filter of a proxy a real sandbox is using
+learn_iso() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; AGENT_PROXY_PORT_BASE=19100
+  egress_start() { echo "$1 $2"; }
+  { agent_proxy_start opencode 0; agent_proxy_start opencode 1; } | sed "s#^$st/##"
+  rm -rf "$st" )
+eq "egress: learn mode uses its own dir and port" "egress/opencode 19100
+egress-learn/opencode 19200" "$(learn_iso)"
+# a learned pattern must keep its regex escapes when pasted, and an agent that wasn't exercised
+# must not get an empty list (config_errors rejects it, and every tick then does no work)
+learn_decl_out() ( st=$(mktemp -d); STATE=$st
+  mkdir -p "$st/egress-learn/opencode"
+  printf '%s\n' 'CONNECT   Dec 19 20:00:00 [1]: Request (file descriptor 4): CONNECT api.example.com:443 HTTP/1.1' \
+    > "$st/egress-learn/opencode/tinyproxy.log"
+  learn_decl opencode; learn_decl vibe
+  rm -rf "$st" )
+eq "egress: learned declarations are quoted, and an unexercised agent gets no empty list" "AGENT_HOSTS_OPENCODE=(
+  '^api\.example\.com$'
+)
+# AGENT_HOSTS_VIBE: not exercised, no hosts observed (its list is unchanged)" "$(learn_decl_out)"
 # ---- item3: with real bwrap, one agent's credentials are invisible from another agent's sandbox
 bwrap_works() { bwrap --unshare-all --clearenv --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \
                        --proc /proc --dev /dev -- /usr/bin/true >/dev/null 2>&1; }
@@ -1407,7 +1453,7 @@ cap() ( # <used today> <max> <command...>: runs it with that counter; "agy" coun
   command() { [[ $1 == -v ]] && return 0; builtin command "$@"; }
   "$@"; r=$?; rm -f "$STATE/agy-runs-$(today)"; return $r )
 # earlier sections stub free_ready: take the real one from the script again
-eval "$(sed -n '/^free_ready() {/p' "$SRC")"
+eval "$(sed -n '/^free_ready() {/,/^}/p' "$SRC")"
 ok  "agy cap: room left, model ready"           cap 5 6 free_ready agy:m
 no  "agy cap: used up, model not ready"         cap 6 6 free_ready agy:m
 ok  "agy cap: other agents are not capped"      cap 6 6 free_ready kilo:m
