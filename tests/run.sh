@@ -863,6 +863,15 @@ if declare -F sandbox_for >/dev/null; then
     echo "$r $(compgen -G "$AGENT_ROOT/vibe/.keep.stale-*" | wc -l) $(cat "$AHOME/.vibe/.env" 2>/dev/null) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
     rm -rf "$st" )
   eq "agents: an interrupted wipe keeps its backup and its login, and starts over" "0 1 KEY nokeep" "$(keep_stale)"
+  keep_merge_link() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home/.vibe" "$AGENT_ROOT/vibe/cache"
+    echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo HOSTSECRET > "$st/host-secret"
+    ln -s "$st/host-secret" "$AGENT_ROOT/vibe/home/.vibe/.env"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $(cat "$st/host-secret") $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
+    rm -rf "$st" )
+  eq "agents: the reset merge never writes through a symlinked destination" "0 HOSTSECRET nokeep" "$(keep_merge_link)"
   # a kept path that is a symlink (a repo test can plant one) is never copied out of the sandbox
   keep_symlink() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
     mkdir -p "$HOME" "$AGENT_ROOT/vibe/home/.vibe" "$AGENT_ROOT/vibe/cache"
@@ -924,6 +933,7 @@ else FAILS+=("fix63: sandbox_for missing"); fi
 if declare -F sandbox_for >/dev/null; then
   # env_masks <agent> <list|count>: the masked paths, or how many
   env_masks() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
+                trap 'cleanup_claude_cfg; rm -rf "$repo"' EXIT
                 git -C "$repo" config user.email t@t; git -C "$repo" config user.name t
                 for f in .env .env.local .npmrc .netrc server.pem credentials.json secrets.yml terraform.tfvars \
                          sub/dir/secrets.yaml sub/dir/terraform.tfvars.json; do
@@ -1768,6 +1778,12 @@ ks_vibe() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
 eq "secrets: a vibe key moved aside by a reset is still known" "1" "$(ks_vibe)"
 has "run_timed: the watcher closes the lock fds" '8>&- 9>&-' "$(sed -n '/^run_timed() {/,/^}/p' "$SRC")"
 has "kilo-login CLI wired" "kilo-login) # sign kilo in" "$(cat "$SRC")"
+# a new Mistral key must not be overwritten by a pending reset's restore
+mistral_order() ( n1=$(grep -n 'agent_reset_recover vibe' "$SRC" | cut -d: -f1); n2=$(grep -n 'MISTRAL_API_KEY=%s' "$SRC" | cut -d: -f1)
+  (( n1 < n2 )) && echo ordered || echo reversed )
+eq "cli: an interrupted reset is recovered before a new Mistral key is written" "ordered" "$(mistral_order)"
+has "kilo: credentials from a run are snapshotted too" 'kilo_secret_snapshot' "$(sed -n '/^free_step() {/,/^}/p' "$SRC")"
+has "learn: a learn run cannot write the real login markers" 'KILO_LOGIN_OK="$STATE/egress-learn/kilo-login-ok"' "$(sed -n '/^learn_hosts() {/,/^}/p' "$SRC")"
 has "PROTECTED_PATHS intact" 'PROTECTED_PATHS' "$(cat "$T/../config.sh")"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"

@@ -248,6 +248,7 @@ probe_usage() {
   agent_proxy_start claude || return 0
   sock=$AGENT_PROXY_SOCK
   cfg=$(claude_cfg_copy) || { log "  usage probe skipped: no writable Claude config"; return 0; }
+  CLAUDE_CFG_RUNS+=("$cfg")   # the EXIT trap removes it if the probe is interrupted
   mkdir -p "$pd"
   box=(bwrap --die-with-parent --new-session --unshare-all --clearenv
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/bin /sbin --symlink usr/lib /lib --symlink usr/lib /lib64
@@ -263,7 +264,7 @@ probe_usage() {
   run=(/usr/bin/bash -c "$EGRESS_SHIM" egress)
   u=$(echo "Reply with just: ok" | timeout 120 "${box[@]}" -- "${run[@]}" claude -p --model haiku --max-turns 1 \
         --output-format stream-json --verbose --tools "" "${CLAUDE_COMMON[@]}" 3<"$CLAUDE_TOKEN_FILE" 2>/dev/null | parse_rate)
-  rm -rf -- "${cfg:?}"
+  cleanup_claude_cfg
   [[ -n $u ]] && echo "$u" > "$STATE/usage.json"
   echo "$u"
 }
@@ -424,34 +425,40 @@ plain_path() {
   for p in "${parts[@]}"; do cur+=/$p; [[ -L $cur ]] && return 1; done
   return 0
 }
+# agent_reset_recover <agent>: finish or archive an interrupted reset before anything else uses
+# the home. Needs AHOME/ACACHE (run agent_dirs first). 0 when nothing is pending or it was handled.
+agent_reset_recover() {
+  local ag=$1 keep="$AGENT_ROOT/$1/.keep" rel left frc phase stale
+  [[ -e $keep ]] || return 0
+  mkdir -p -m700 -- "$AHOME" "$ACACHE" || return 1
+  phase=$(cat "$keep/.phase" 2>/dev/null)
+  left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null); frc=$?
+  if [[ $phase == wiped ]] || { [[ -z $phase ]] && (( frc == 0 )) && [[ -z $left ]]; }; then
+    # The wipe had finished, so the backup is complete: put it back.
+    cp -a -- "$keep/." "$AHOME/" && rm -rf -- "$keep" && rm -f -- "$AHOME/.phase" || {
+      log "  agent reset: couldn't restore $keep; keeping it"; return 1; }
+    return 0
+  fi
+  # The wipe may be partial. Put back what the live home has already lost (never through a
+  # symlink, never over a live file), then archive the backup and let the caller reset again.
+  for rel in "${AGENT_KEEP_FILES[@]}"; do
+    plain_path "$keep" "$rel" && [[ -f $keep/$rel ]] || continue
+    plain_path "$AHOME" "$rel" || continue
+    [[ -e $AHOME/$rel ]] && continue
+    mkdir -p -- "$AHOME/$(dirname "$rel")" && cp -p -- "$keep/$rel" "$AHOME/$rel" || {
+      log "  agent reset: couldn't put $rel back from $keep; keeping it for a retry"; return 1; }
+  done
+  stale="$keep.stale-$EPOCHSECONDS"
+  mv -- "$keep" "$stale" || return 1
+  log "  agent reset: an earlier reset stopped midway; its backup is kept at $stale, starting over"
+  return 0
+}
 agent_reset_for_repo() {
-  local ag=$1 repo old mark="$AGENT_ROOT/$1/.last-repo" keep="$AGENT_ROOT/$1/.keep" rel left frc
+  local ag=$1 repo old mark="$AGENT_ROOT/$1/.last-repo" keep="$AGENT_ROOT/$1/.keep" rel left
   repo=$(realpath -e "$2" 2>/dev/null || printf '%s' "$2")
   old=$(cat "$mark" 2>/dev/null)
   mkdir -p -m700 -- "$AHOME" "$ACACHE" || return 1
-  # A .keep here means an earlier reset stopped midway: it may hold the only copy of the kept
-  # files. Check it before the same-repo shortcut, or an interrupted switch would start the agent
-  # with a half-cleared home. .phase says how far it got: "wiped" = home/cache are empty and the
-  # backup is complete; anything else = the wipe may be partial.
-  if [[ -e $keep ]]; then
-    local phase; phase=$(cat "$keep/.phase" 2>/dev/null)
-    left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null); frc=$?
-    if [[ $phase == wiped ]] || { [[ -z $phase ]] && (( frc == 0 )) && [[ -z $left ]]; }; then
-      cp -a -- "$keep/." "$AHOME/" && rm -rf -- "$keep" && rm -f -- "$AHOME/.phase" || {
-        log "  agent reset: couldn't restore $keep; keeping it, not resetting"; return 1; }
-    else
-      # The wipe may be partial: archive the backup and put anything it holds that the live home
-      # no longer has back, so a kept login is not lost when the reset is redone below.
-      local stale="$keep.stale-$EPOCHSECONDS"
-      mv -- "$keep" "$stale" || return 1
-      for rel in "${AGENT_KEEP_FILES[@]}"; do
-        plain_path "$stale" "$rel" && [[ -f $stale/$rel ]] || continue
-        plain_path "$AHOME" "$rel" && [[ -e $AHOME/$rel ]] && continue
-        mkdir -p -- "$AHOME/$(dirname "$rel")" && cp -p -- "$stale/$rel" "$AHOME/$rel" || continue
-      done
-      log "  agent reset: an earlier reset stopped midway; its backup is kept at $stale, starting over"
-    fi
-  fi
+  agent_reset_recover "$ag" || return 1
   [[ $old == "$repo" ]] && return 0
   mkdir -p -m700 "$keep" || return 1
   for rel in "${AGENT_KEEP_FILES[@]}"; do
@@ -1030,6 +1037,10 @@ free_step() {
     sed 's/\x1b\[[0-9;]*m//g; /^[[:space:]]*$/d' "$tmp" | head -20 | while IFS= read -r l; do log "  $agent said: ${l:0:160}"; done
   fi
   rm -f "$tmp"
+  # A credential that first appears during the run (and stays) must still reach the guard. One
+  # that appears and vanishes within the run is not observable from the host; generic patterns
+  # still apply to it.
+  [[ $agent == kilo ]] && kilo_secret_snapshot
   return $rc
 }
 
@@ -2962,13 +2973,13 @@ learn_hosts() { # run the selftest behind logging proxies, then print each agent
   trap 'exit 130' INT TERM
   rm -rf "$STATE/egress-learn"
   AGENT_LEARN=1   # diagnostic routing is chosen here, and nowhere else
-  local old_mark=${KILO_LOGIN_MARK:-}
-  KILO_LOGIN_MARK="$STATE/egress-learn/kilo-signed-out"   # a learn run never benches the real lane
+  local old_mark=${KILO_LOGIN_MARK:-} old_ok=${KILO_LOGIN_OK:-}
+  KILO_LOGIN_MARK="$STATE/egress-learn/kilo-signed-out" KILO_LOGIN_OK="$STATE/egress-learn/kilo-login-ok"   # a learn run never speaks for the real lane
   selftest
   [[ -s $CLAUDE_TOKEN_FILE ]] && probe_usage >/dev/null
   for a in opencode kilo agy vibe claude; do learn_decl "$a"; done
   learn_proxy_stop
-  KILO_LOGIN_MARK=$old_mark
+  KILO_LOGIN_MARK=$old_mark; KILO_LOGIN_OK=$old_ok
   AGENT_LEARN=0
   trap - EXIT INT TERM
   return 0
@@ -3830,11 +3841,14 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     echo "Paste the Mistral API key (console.mistral.ai > API keys; input is hidden), then press Enter:"
     IFS= read -rs tok; echo
     [[ $tok =~ ^[A-Za-z0-9_-]{24,96}$ ]] || { echo "That doesn't look like a Mistral API key. Nothing saved."; exit 1; }
+    lock_cli   # from here to the test, nothing else may touch the agent dirs
+    # Finish an interrupted reset first: its restore would overwrite the key we are about to save.
+    agent_dirs vibe && agent_reset_recover vibe || { echo "Vibe's home has an unfinished reset ($AGENT_ROOT/vibe/.keep*); nothing saved."; exit 1; }
     f="$AGENT_ROOT/vibe/home/.vibe/.env"; mkdir -p "${f%/*}"
     (umask 077; printf 'MISTRAL_API_KEY=%s\n' "$tok" > "$f.new") && mv "$f.new" "$f"; unset tok
     echo "Saved to $f (only you and the bot's sandbox can read it). Testing it inside the sandbox (one tiny call)..."
     t="$STATE/vibe-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
-    lock_cli; agent_config; sandbox_for "$t" vibe || { echo "sandbox setup failed"; exit 1; }
+    agent_config; sandbox_for "$t" vibe || { echo "sandbox setup failed"; exit 1; }
     if "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" timeout 120 vibe -p "Reply with just: ok" --output text --max-turns 1 --trust 2>&1 | tee /dev/stderr | $GREP -qiE '\bok\b'; then
       echo "OK: the bot's vibe works."
     else echo "The test call did not answer ok (see above). Check the key, or that the free plan is active."; exit 1; fi ;;
