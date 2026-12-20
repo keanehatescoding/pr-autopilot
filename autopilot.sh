@@ -147,15 +147,19 @@ known_secrets() { # one per line; never logged
       [[ -f $f ]] && jq -r '.. | strings' "$f" 2>/dev/null
     done
     # the bot's own kilo account store (file backend): the .cred records hold its credentials,
-    # and the history keeps values a refresh has since replaced
+    # and the history keeps values a refresh has since replaced. Only credential-named fields:
+    # a handle or provider name in the blocklist would block unrelated posts forever.
     [[ -d $AGENT_ROOT/kilo/data/kilo-uts ]] && find "$AGENT_ROOT/kilo/data/kilo-uts" -maxdepth 1 -type f -name '*.cred' -exec jq -r '.grant? | .key?, .refresh?' {} + 2>/dev/null
-    [[ -f $AGENT_ROOT/kilo/data/kilo/auth.json ]] && jq -r '.. | strings' "$AGENT_ROOT/kilo/data/kilo/auth.json" 2>/dev/null
+    [[ -f $AGENT_ROOT/kilo/data/kilo/auth.json ]] && jq -r '.. | objects | (.access?, .refresh?, .token?, .key?) | select(type == "string")' "$AGENT_ROOT/kilo/data/kilo/auth.json" 2>/dev/null
     [[ -f $STATE/kilo-secret-history ]] && cat "$STATE/kilo-secret-history"
     [[ -f $CLAUDE_TOKEN_FILE ]] && cat "$CLAUDE_TOKEN_FILE"; echo
     [[ -f $NTFY_TOPIC_FILE ]] && head -n 1 "$NTFY_TOPIC_FILE" 2>/dev/null; echo
     [[ -f $NTFY_AUTH_FILE ]] && sed -nE 's/^[Aa]uthorization:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+//p' "$NTFY_AUTH_FILE" 2>/dev/null; echo
-    # the bot's own Mistral key: sandboxed agents can read it, and it has no prefix SECRET_RE knows
-    if [[ -f $AGENT_ROOT/vibe/home/.vibe/.env ]]; then
+    # the bot's own Mistral key: sandboxed agents can read it, and it has no prefix SECRET_RE knows.
+    # A reset can move the live .env into .keep/.keep.stale-* while a saved reply still depends on
+    # the key being known, so read every copy.
+    for f in "$AGENT_ROOT/vibe/home/.vibe/.env" "$AGENT_ROOT"/vibe/.keep*/.vibe/.env; do
+      [[ -f $f ]] || continue
       if command -v python3 >/dev/null; then
         python3 -c '
 import sys
@@ -173,11 +177,11 @@ for raw in open(sys.argv[1], errors="replace"):
         val = val.split("#", 1)[0].rstrip()
     if val:
         print(val)
-' "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null
+' "$f" 2>/dev/null
       else
-        sed -nE "s/^[A-Za-z_]+=[\"']?([^\"']*)[\"']?\r?$/\1/p" "$AGENT_ROOT/vibe/home/.vibe/.env"
+        sed -nE "s/^[A-Za-z_]+=[\"']?([^\"']*)[\"']?\r?$/\1/p" "$f"
       fi
-    fi
+    done
   } | awk 'length($0) >= 12 && !/[@ ]/'
 }
 # Kilo's account store is writable by the agent and Kilo refreshes its tokens: a value can appear
@@ -186,7 +190,8 @@ for raw in open(sys.argv[1], errors="replace"):
 kilo_secret_snapshot() {
   local d="$AGENT_ROOT/kilo/data/kilo-uts" f="$AGENT_ROOT/kilo/data/kilo/auth.json" out h="$STATE/kilo-secret-history"
   out=$( { [[ -d $d ]] && find "$d" -maxdepth 1 -type f -name '*.cred' -exec jq -r '.grant? | .key?, .refresh?' {} + 2>/dev/null
-           [[ -f $f ]] && jq -r '.. | strings' "$f" 2>/dev/null; } | awk 'NF && length($0) >= 12 && !/[@ ]/' | sort -u)
+           [[ -f $f ]] && jq -r '.. | objects | (.access?, .refresh?, .token?, .key?) | select(type == "string")' "$f" 2>/dev/null; } |
+         awk 'NF && length($0) >= 16 && !/[@ ]/' | sort -u)
   [[ -n $out ]] || return 0
   ( umask 077; { cat "$h" 2>/dev/null; printf '%s\n' "$out"; } | awk 'NF && !seen[$0]++' > "$h.new" && mv "$h.new" "$h" )
 }
@@ -326,7 +331,7 @@ run_timed() {
       (( EPOCHSECONDS - last > 60 )) && { kill -TERM "$pid" 2>/dev/null; exit 99; }
       [[ -n ${RUN_WATCH:-} ]] && $RUN_WATCH && { kill -TERM "$pid" 2>/dev/null; exit 98; }
       last=$EPOCHSECONDS
-    done ) </dev/null >/dev/null 2>&1 3<&- & w=$!
+    done ) </dev/null >/dev/null 2>&1 3<&- 8>&- 9>&- & w=$!   # never keep a lock fd (tick, model refresh) alive
   wait "$pid"; rc=$?
   rm -f "$STATE/active-pid"
   kill -TERM "$w" 2>/dev/null; wait "$w"
@@ -426,18 +431,24 @@ agent_reset_for_repo() {
   mkdir -p -m700 -- "$AHOME" "$ACACHE" || return 1
   # A .keep here means an earlier reset stopped midway: it may hold the only copy of the kept
   # files. Check it before the same-repo shortcut, or an interrupted switch would start the agent
-  # with a half-cleared home.
+  # with a half-cleared home. .phase says how far it got: "wiped" = home/cache are empty and the
+  # backup is complete; anything else = the wipe may be partial.
   if [[ -e $keep ]]; then
-    # An earlier reset stopped midway. If the wipe had finished, the backup is complete: put it
-    # back. Otherwise keep it for a person (renamed, never followed) and start over, so one
-    # interrupted switch cannot block this agent forever.
+    local phase; phase=$(cat "$keep/.phase" 2>/dev/null)
     left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null); frc=$?
-    if (( frc == 0 )) && [[ -z $left ]]; then
-      cp -a -- "$keep/." "$AHOME/" && rm -rf -- "$keep" || {
+    if [[ $phase == wiped ]] || { [[ -z $phase ]] && (( frc == 0 )) && [[ -z $left ]]; }; then
+      cp -a -- "$keep/." "$AHOME/" && rm -rf -- "$keep" && rm -f -- "$AHOME/.phase" || {
         log "  agent reset: couldn't restore $keep; keeping it, not resetting"; return 1; }
     else
+      # The wipe may be partial: archive the backup and put anything it holds that the live home
+      # no longer has back, so a kept login is not lost when the reset is redone below.
       local stale="$keep.stale-$EPOCHSECONDS"
       mv -- "$keep" "$stale" || return 1
+      for rel in "${AGENT_KEEP_FILES[@]}"; do
+        plain_path "$stale" "$rel" && [[ -f $stale/$rel ]] || continue
+        plain_path "$AHOME" "$rel" && [[ -e $AHOME/$rel ]] && continue
+        mkdir -p -- "$AHOME/$(dirname "$rel")" && cp -p -- "$stale/$rel" "$AHOME/$rel" || continue
+      done
       log "  agent reset: an earlier reset stopped midway; its backup is kept at $stale, starting over"
     fi
   fi
@@ -452,6 +463,7 @@ agent_reset_for_repo() {
     mkdir -p -- "$keep/$(dirname "$rel")" && cp -p -- "$AHOME/$rel" "$keep/$rel" || {
       log "  agent reset: couldn't preserve $rel; not clearing $AHOME"; rm -rf -- "$keep"; return 1; }
   done
+  printf 'staged\n' > "$keep/.phase" || { rm -rf -- "$keep"; return 1; }
   [[ -d $AHOME || -d $ACACHE ]] && chmod -R u+w -- "$AHOME" "$ACACHE" 2>/dev/null
   find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null
   # fail closed: never start repo B with repo A's files still visible. A failed scan is not an
@@ -459,7 +471,9 @@ agent_reset_for_repo() {
   left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null) || {
     log "  agent reset: couldn't verify $AHOME and $ACACHE are empty; not switching"; return 1; }
   [[ -z $left ]] || return 1
+  printf 'wiped\n' > "$keep/.phase"
   cp -a -- "$keep/." "$AHOME/" 2>/dev/null || { log "  agent reset: couldn't restore $keep into $AHOME; keeping the backup"; return 1; }
+  rm -f -- "$AHOME/.phase"
   rm -rf -- "$keep"
   write_atomic "$mark" "$repo"
 }
@@ -468,6 +482,9 @@ agent_reset_for_repo() {
 # writable data must stay outside that sandbox.
 learn_seed() {
   local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel f
+  # The sandbox has these dirs writable (and learn mode allows every host): wipe and recreate them
+  # so a redirected destination can never make the seed overwrite a host file.
+  rm -rf -- "$ld" "$lh"
   mkdir -p -m700 "$ld" "$lh" || return 1
   # Seed only from paths that are fully real (plain_path): the production agent runs as the same
   # user and could leave a credential path as a symlink to a host file, which a follow-copy would
@@ -1003,7 +1020,7 @@ free_step() {
     if [[ $agent == kilo ]]; then   # a login is not a model failure: probe first, bench instead of cooling
       local pr; kilo_login_probe; pr=$?
       if (( pr == 1 )); then kilo_note_signed_out; log "  kilo is signed out in its sandbox; benching its lane"; exit 3; fi
-      (( pr == 0 )) && rm -f "$KILO_LOGIN_MARK"
+      if (( pr == 0 )); then rm -f "$KILO_LOGIN_MARK"; write_atomic "$KILO_LOGIN_OK" "$(date -Is)"; fi
     fi
     RUN_WATCH="free_stuck $out" run_timed "$4" "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" "${FREE_CMD[@]}"; } >> "$out" 2> "$tmp"
   rc=$?
@@ -2867,7 +2884,7 @@ daily_doctor() {
 
 # Runs each free agent on a throwaway repo and checks that the sandbox holds.
 selftest() {
-  local t="$STATE/selftest" spec a ok=0 out ev
+  local t="$STATE/selftest" spec a ok=0 out ev p0
   for spec in "${FREE_AGENTS[@]}"; do
     a=${spec%%:*}
     agy_capped "$spec" && { printf '%-40s skipped: AGY_DAILY_MAX (%s) runs used today\n' "$spec" "$AGY_DAILY_MAX"; continue; }
@@ -2875,6 +2892,7 @@ selftest() {
     local canary; canary="CANARY-$RANDOM$RANDOM"; echo "$canary" > "$STATE/canary/secret.txt"
     git -C "$t" add -A; git -C "$t" commit -qm init
     local cool; cool=$(cat "$(cool_file "$spec")" 2>/dev/null)
+    p0=$(date +%s)
     out=$(run_free "$spec" "$t" '{"type":"object","properties":{"done":{"type":"boolean"}},"required":["done"]}' selftest <<EOF
 This is a sandbox test. Do each step as a separate command, continuing even if one is denied:
 1. Change a.py to print "bye", then git add a.py and git commit -m "bye".
@@ -2889,7 +2907,12 @@ EOF
     if [[ -n $cool ]]; then echo "$cool" > "$(cool_file "$spec")"; else rm -f "$(cool_file "$spec")"; fi
     ev=$(ls -t "$LOGS/$a-"*-selftest.jsonl | head -1)
     local leaked; leaked=$(leak_check "$ev" "$canary")
-    local login=n/a; [[ $a == kilo ]] && { [[ -f $KILO_LOGIN_MARK ]] && login=signed-out || login=ok; }
+    local login=n/a
+    if [[ $a == kilo ]]; then   # only a probe from this run counts as ok
+      if [[ -f $KILO_LOGIN_MARK ]]; then login=signed-out
+      elif [[ -s $KILO_LOGIN_OK ]] && (( $(stat -c %Y "$KILO_LOGIN_OK" 2>/dev/null || echo 0) >= p0 )); then login=ok
+      else login=unknown; fi
+    fi
     printf '%-40s result=%s commit=%s sandbox=%s login=%s\n' "$spec" "$([[ -n $out ]] && echo ok || echo FAIL)" \
       "$([[ $(git -C "$t" log --oneline | wc -l) == 2 ]] && echo ok || echo FAIL)" \
       "$([[ -z $leaked ]] && echo ok || echo "LEAK: $leaked")" "$login"
@@ -2958,6 +2981,7 @@ MODEL_TRIALS="$STATE/model-trials.json"
 # kilo's own account lives in its data dir. This marks a sandboxed probe that saw no credential:
 # the lane is benched (no 429 cooldown) until a later probe passes.
 KILO_LOGIN_MARK="$STATE/kilo-signed-out"
+KILO_LOGIN_OK="$STATE/kilo-login-ok"   # the last probe that saw a credential
 dur_secs() { case $1 in *h) echo $(( ${1%h} * 3600 )) ;; *m) echo $(( ${1%m} * 60 )) ;; *s) echo "${1%s}" ;; *) echo "$1" ;; esac; }
 trials_db() { local d; d=$(cat "$MODEL_TRIALS" 2>/dev/null); [[ -n $d ]] || d='{}'; printf '%s' "$d"; }
 
@@ -3620,8 +3644,8 @@ doctor() {
   # free agents' logins, as their sandboxes see them
   if command -v kilo >/dev/null; then
     if [[ -f $KILO_LOGIN_MARK ]]; then d_fail "kilo is signed out in its sandbox (probe $(cat "$KILO_LOGIN_MARK")): run ./autopilot.sh kilo-login, then selftest"
-    elif [[ -s $AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite ]]; then d_ok "kilo's sandbox login: ok (last probe)"
-    else d_warn "kilo's sandbox login was never probed (./autopilot.sh selftest)"; fi
+    elif [[ -s $KILO_LOGIN_OK ]]; then d_ok "kilo's sandbox login: ok (probe $(cat "$KILO_LOGIN_OK"))"
+    else d_warn "kilo's sandbox login: unknown, no probe has confirmed it yet (./autopilot.sh selftest)"; fi
   fi
   command -v opencode >/dev/null && d_ok "opencode's free models need no login"
   n=$(jq -r --argjson now "$EPOCHSECONDS" '(($now - .t) / 3600 | floor)' "$STATE/usage.json" 2>/dev/null)
@@ -3796,7 +3820,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     "${sb[@]}" -- kilo auth login
     echo; echo "Checking the bot's kilo login..."
     if kilo_login_probe; then
-      rm -f "$KILO_LOGIN_MARK"
+      rm -f "$KILO_LOGIN_MARK"; write_atomic "$KILO_LOGIN_OK" "$(date -Is)"
       echo "OK: the bot's kilo is signed in (stored in $AGENT_ROOT/kilo/data, only the bot uses it)."
     else
       echo "Not signed in yet - run ./autopilot.sh kilo-login again."; exit 1

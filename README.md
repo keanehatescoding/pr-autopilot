@@ -110,7 +110,8 @@ ntfy app. The topic is stored in `state/ntfy-topic`, outside the repo, because a
 
 Changing the bot: build the new autopilot.sh beside it, `git add` any test or config changes that go with it,
 then run install.sh. It refuses while a tick is running, when the tests fail, or when the live file has
-uncommitted edits. Every tick logs the version it ran as (`=== tick [fix31]`), so a bad tick maps to its install.
+uncommitted edits: if it fails after config.sh changes were staged, restore them (`git restore --staged
+--worktree config.sh`) before the next tick, since the running executable may not understand the new settings. Every tick logs the version it ran as (`=== tick [fix31]`), so a bad tick maps to its install.
 
 Labels: `autopilot` (bot PR), `autopilot-ready`, `autopilot-stuck` (5 fix rounds used), `autopilot-needs-human`.
 Put `autopilot-skip` on an issue to keep the bot off it. Add repo names to `EXCLUDE_REPOS` to keep it out entirely.
