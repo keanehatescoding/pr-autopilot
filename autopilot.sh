@@ -605,8 +605,14 @@ migrate_pairs() {
     "$STATE/agent-cache/claude-cli-nodejs"    "$AGENT_ROOT/claude/cache/claude-cli-nodejs"
 }
 migrate_agents() { # [--revert]
-  local revert=false from to t n=0
+  local revert=false from to t n=0 a
   [[ ${1:-} == --revert ]] && revert=true
+  # Finish any interrupted per-agent reset first: an older layout (or the rollback target) has no
+  # recovery reader, so a login left in .keep must be put back before the homes are moved.
+  for a in "${AGENT_NAMES[@]}"; do
+    agent_dirs "$a" || return 1
+    agent_reset_recover "$a" || { echo "couldn't recover $a's interrupted reset; nothing moved"; return 1; }
+  done
   while IFS=$'\t' read -r from to; do
     if $revert; then t=$from; from=$to; to=$t; fi
     [[ -e $from || -L $from ]] || continue
@@ -2793,10 +2799,12 @@ EOF
 
 # ------------------------------------------------------------------ main ----
 # fix_more_window: seconds into a tick during which another queued PR may start: FIX_MORE_WITHIN,
-# shortened so a worst-case free fix (deps 10m + FREE_TIMEOUT + FREE_NUDGE_TIMEOUT) ends inside the
-# service's 65min TimeoutStartSec. Negative = never.
+# shortened so a worst-case free fix (deps 10m + two kilo login probes + FREE_TIMEOUT +
+# FREE_NUDGE_TIMEOUT) ends inside the service's 65min TimeoutStartSec. Negative = never.
 fix_more_window() {
-  local w=$(( ${FIX_MORE_WITHIN:-15} * 60 )) cap=$(( 3900 - 600 - $(dur_secs "$FREE_TIMEOUT") - $(dur_secs "$FREE_NUDGE_TIMEOUT") ))
+  local w=$(( ${FIX_MORE_WITHIN:-15} * 60 )) probes=0 a
+  for a in "${FREE_AGENTS[@]}"; do [[ ${a%%:*} == kilo ]] && { probes=120; break; }; done
+  local cap=$(( 3900 - 600 - probes - $(dur_secs "$FREE_TIMEOUT") - $(dur_secs "$FREE_NUDGE_TIMEOUT") ))
   echo $(( w < cap ? w : cap ))
 }
 tick_stderr_restore() { # close the tee pipe so its output is fully flushed before main() exits

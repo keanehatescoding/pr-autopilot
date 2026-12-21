@@ -127,8 +127,9 @@ eq  "git never falls back to the bot's own repo" "$W" "${GIT_CEILING_DIRECTORIES
 eq  "dur_secs 30m"                     1800 "$(dur_secs 30m)"
 eq  "dur_secs 2h"                      7200 "$(dur_secs 2h)"
 eq  "cool_file name"                   "$STATE/agentcool/kilo_kilo_kilo-auto_free" "$(cool_file kilo:kilo/kilo-auto/free)"
-eq  "multi-fix window, defaults"       900 "$(FIX_MORE_WITHIN=15 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
-eq  "multi-fix window, 45m runs"       300 "$(FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, defaults (no kilo)" 900 "$(FREE_AGENTS=(opencode:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, 45m runs (no kilo)" 300 "$(FREE_AGENTS=(opencode:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, kilo login probes reserved" 180 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
 ok  "multi-fix window, 55m runs: none" test "$(FIX_MORE_WITHIN=15 FREE_TIMEOUT=55m FREE_NUDGE_TIMEOUT=5m fix_more_window)" -lt 0
 eq  "multi-fix window, off"            0 "$(FIX_MORE_WITHIN=0 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
 
@@ -1861,6 +1862,12 @@ r3_clean_keep() ( d=$(mktemp -d); CLAUDE_CFG_RUNS=("$d"); rm() { return 1; }
   cleanup_claude_cfg; printf '%s %s' "$([[ -e $d ]] && echo kept || echo gone)" "${#CLAUDE_CFG_RUNS[@]}"
   command rm -rf "$d" )
 eq "r3: Claude config cleanup keeps a path it could not remove" "kept 1" "$(r3_clean_keep)"
+r4_migrate_recover() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$STATE/agents
+  mkdir -p "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+  echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo wiped > "$AGENT_ROOT/vibe/.keep/.phase"
+  migrate_agents >/dev/null; cat "$AGENT_ROOT/vibe/home/.vibe/.env"; rm -rf "$st" )
+eq "r4: migrate-agents recovers a pending agent reset before moving" "KEY" "$(r4_migrate_recover)"
+
 has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg' EXIT" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"

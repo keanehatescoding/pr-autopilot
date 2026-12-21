@@ -61,6 +61,9 @@ has "hand-edited live: refused"      "aren't committed" "$(inst --rollback fix1 
 git checkout -q autopilot.sh
 out=$(FAKE_TESTS=fail inst --rollback fix1)        # rollbacks skip the tests
 eq  "rollback: v1 is live again"     v1 "$(./autopilot.sh)"
+eq  "rollback: matching config restored" "X=1" "$(cat config.sh)"
+eq  "rollback: script and config committed together" "autopilot.sh config.sh" "$(git show --name-only --format= HEAD | sort | xargs)"
+eq  "rollback: config backup of fix2" "X=2" "$(cat state/config.sh.bak2)"
 eq  "rollback: tagged as next"       fix3 "$(git describe --match 'fix[0-9]*')"
 has "rollback: default message"      "Roll back to fix1" "$(git log -1 --format=%s)"
 eq  "rollback: backup of v2"         v2 "$(bash state/autopilot.sh.bak2)"

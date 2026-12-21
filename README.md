@@ -119,7 +119,12 @@ new Vibe directory, after which the old key cannot be moved automatically). If i
 commit, restore the previous config (`git stash push -- config.sh` if it was staged) and only then re-enable
 the timer. If it fails after the commit (for example while creating the fixN tag), the new executable and
 config are already installed as a pair: check `git log -1`, keep them together (do not restore only the old
-config), or roll back with `./install.sh --rollback` naming the previous `fixN` tag (for a failed `fix102` install, `--rollback fix101`). Every tick logs the version it ran as (`=== tick [fix31]`), so a bad tick maps to its install.
+config), or roll back to the previous `fixN` tag. Before a rollback, stop the timer and run
+`./autopilot.sh migrate-agents`: it recovers any interrupted agent reset (for example Vibe's key left in
+`.keep`), so an older executable can see the live login. Then run `./install.sh --rollback fixN`; it restores
+both `autopilot.sh` and `config.sh` from that tag. Afterward run `./autopilot.sh doctor`, restore or provision
+a login only if doctor reports it missing, and start the timer. Every tick logs the version it ran as
+(`=== tick [fix31]`), so a bad tick maps to its install.
 
 Labels: `autopilot` (bot PR), `autopilot-ready`, `autopilot-stuck` (5 fix rounds used), `autopilot-needs-human`.
 Put `autopilot-skip` on an issue to keep the bot off it. Add repo names to `EXCLUDE_REPOS` to keep it out entirely.
