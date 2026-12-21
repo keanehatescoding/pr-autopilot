@@ -848,6 +848,19 @@ if declare -F sandbox_for >/dev/null; then
     echo "$r $(cat "$AHOME/.vibe/.env" 2>/dev/null) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
     rm -rf "$st" )
   eq "agents: an interrupted restore is completed on the next run" "0 KEY nokeep" "$(keep_recover)"
+  keep_partial() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+    echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo wiped > "$AGENT_ROOT/vibe/.keep/.phase"
+    agent_dirs vibe
+    cp() { printf 'TRUNC' > "${@: -1}"; return 1; }
+    r=0; agent_reset_recover vibe || r=$?
+    first="$r $(cat "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null || echo absent) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo gone) $(compgen -G "$AGENT_ROOT/vibe/home/.vibe/.env.restore.*" | wc -l)"
+    unset -f cp
+    r=0; agent_reset_recover vibe || r=$?
+    printf '%s|%s %s %s' "$first" "$r" "$(cat "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null)" "$([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo gone)"
+    rm -rf "$st" )
+  eq "agents: a failed restore leaves no partial live file and can be retried" \
+     "1 absent keep 0|0 KEY gone" "$(keep_partial)"
   keep_legacy() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
     mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
     echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"
@@ -1885,6 +1898,15 @@ r6_cfg_subshell() ( st=$(mktemp -d); mkdir -p "$st/shm" "$st/template"
   printf '%s %s %s' "$before" "$after" "${#CLAUDE_CFG_RUNS[@]}"
   rm -rf "$st" )
 eq "r6: parent cleanup removes a copy registered only in a subshell" "kept gone 0" "$(r6_cfg_subshell)"
+r6_seed_find() ( d=$(mktemp -d); mkdir -p "$d/rd/kilo-uts" "$d/ld" "$d/lh"; echo key > "$d/rd/kilo-uts/a"
+  find() { return 1; }
+  learn_seed kilo "$d/rd" "$d/ld" "$d/rh" "$d/lh" && echo seeded || echo refused
+  command rm -rf "$d" )
+eq "r6: a failed login directory enumeration refuses seeding" "refused" "$(r6_seed_find)"
+r6_seed_absent() ( d=$(mktemp -d); mkdir -p "$d/rd" "$d/ld" "$d/lh"
+  learn_seed kilo "$d/rd" "$d/ld" "$d/rh" "$d/lh"; echo $?
+  command rm -rf "$d" )
+eq "r6: absent optional login sources still allow seeding" "0" "$(r6_seed_absent)"
 
 has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg' EXIT" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 

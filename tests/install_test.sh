@@ -17,6 +17,7 @@ printf '#!/bin/bash\necho "${FAKE_STATE:-inactive}"\n' > "$R/bin/systemctl"
 chmod 755 "$R/tests/run.sh" "$R/bin/systemctl"
 printf 'state/\n*.new\nc/\nmsg\n' > "$R/.gitignore"
 echo 'X=1' > "$R/config.sh"
+echo note > "$R/notes.txt"
 cd "$R" || exit 1
 export PATH=$R/bin:$PATH GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 git init -q && git config user.name test && git config user.email test@localhost
@@ -59,6 +60,12 @@ eq  "install: no temp file left"     "" "$(ls ./*.new 2>/dev/null)"
 echo '# edited by hand' >> autopilot.sh
 has "hand-edited live: refused"      "aren't committed" "$(inst --rollback fix1 msg)"
 git checkout -q autopilot.sh
+echo '# staged only' >> notes.txt; git add notes.txt
+git restore --source=HEAD --worktree notes.txt
+out=$(inst --rollback fix1 msg)
+has "staged-only change: refused"    "uncommitted changes in: notes.txt" "$out"
+eq  "staged-only change: not installed" v2 "$(./autopilot.sh)"
+git reset -q HEAD -- notes.txt; git restore --source=HEAD --worktree notes.txt
 out=$(FAKE_TESTS=fail inst --rollback fix1)        # rollbacks skip the tests
 eq  "rollback: v1 is live again"     v1 "$(./autopilot.sh)"
 eq  "rollback: matching config restored" "X=1" "$(cat config.sh)"

@@ -122,7 +122,9 @@ config as `state/config.sh.bakN`), restore both to one consistent pre-install st
 any staged config), and only then restart the timer. If it fails after the commit
 (for example while creating the fixN tag), the new executable and config are already installed as a pair:
 check `git log -1`, keep them together (do not restore only the old config), or roll back to the previous
-`fixN` tag. Before a rollback, stop the timer (`systemctl --user stop pr-autopilot.timer`), wait for any
+`fixN` tag. If you keep the new pair, run `./autopilot.sh migrate-agents` before restarting the timer or
+running an agent: the new executable expects the per-agent layout. Before a rollback, stop the timer
+(`systemctl --user stop pr-autopilot.timer`), wait for any
 active tick to finish (`systemctl --user is-active pr-autopilot.service` must say `inactive`), make sure
 `state/unpushed` has no saved `*.json` (an older executable cannot scan the newer Kilo secret history, so
 let the bot replay them first, or move them aside only if you accept losing that saved work), and run
@@ -131,8 +133,12 @@ let the bot replay them first, or move them aside only if you accept losing that
 layout (for example `fix84`), run `./autopilot.sh migrate-agents --revert` instead (it performs the same
 recovery before moving state back); it keeps an existing destination instead of overwriting it. Then run
 `./install.sh --rollback fixN`; it restores both `autopilot.sh` and `config.sh` from that tag, and can be
-retried after an interruption. After the rollback run `./autopilot.sh doctor`, restore or provision a login
-only if doctor reports it missing, and start the timer. Every tick logs the version it ran as
+retried after an interruption. If it refuses or fails before its commit after you moved the agent state,
+run `./autopilot.sh migrate-agents` to move the layout back for the still-installed executable; resolve any
+`kept ... (already exists)` conflict first and verify the logins. After the rollback run
+`./autopilot.sh doctor` and also check each required agent login explicitly, including Vibe's key in
+`state/agents/vibe/home/.vibe/.env` and Kilo's account store; doctor can skip an absent key. Restore or
+provision any missing login, then start the timer. Every tick logs the version it ran as
 (`=== tick [fix31]`), so a bad tick maps to its install.
 
 Labels: `autopilot` (bot PR), `autopilot-ready`, `autopilot-stuck` (5 fix rounds used), `autopilot-needs-human`.

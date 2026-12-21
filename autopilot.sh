@@ -431,6 +431,17 @@ plain_path() {
   for p in "${parts[@]}"; do cur+=/$p; [[ -L $cur ]] && return 1; done
   return 0
 }
+# restore_kept_file <keep> <home> <rel>: copy one kept file through a sibling temp, then rename it
+# into place only after the copy succeeds, so a failed restore never leaves a truncated live file.
+restore_kept_file() {
+  local keep=$1 home=$2 rel=$3 tmp
+  [[ -e $home/$rel || -L $home/$rel ]] && return 1
+  mkdir -p -- "$home/$(dirname "$rel")" || return 1
+  tmp=$(mktemp "$home/$rel.restore.XXXXXX") || return 1
+  if ! cp -p -- "$keep/$rel" "$tmp"; then rm -f -- "$tmp"; return 1; fi
+  if ! mv -- "$tmp" "$home/$rel"; then rm -f -- "$tmp"; return 1; fi
+  return 0
+}
 # agent_reset_recover <agent>: finish or archive an interrupted reset before anything else uses
 # the home. Needs AHOME/ACACHE (run agent_dirs first). 0 when nothing is pending or it was handled.
 agent_reset_recover() {
@@ -447,7 +458,7 @@ agent_reset_recover() {
       plain_path "$keep" "$rel" && [[ -f $keep/$rel ]] || continue
       plain_path "$AHOME" "$rel" || continue
       [[ -e $AHOME/$rel ]] && continue
-      mkdir -p -- "$AHOME/$(dirname "$rel")" && cp -p -- "$keep/$rel" "$AHOME/$rel" || {
+      restore_kept_file "$keep" "$AHOME" "$rel" || {
         log "  agent reset: couldn't put $rel back from $keep; keeping it for a retry"; return 1; }
     done
     rm -rf -- "$keep" && rm -f -- "$AHOME/.phase" || {
@@ -460,7 +471,7 @@ agent_reset_recover() {
     plain_path "$keep" "$rel" && [[ -f $keep/$rel ]] || continue
     plain_path "$AHOME" "$rel" || continue
     [[ -e $AHOME/$rel ]] && continue
-    mkdir -p -- "$AHOME/$(dirname "$rel")" && cp -p -- "$keep/$rel" "$AHOME/$rel" || {
+    restore_kept_file "$keep" "$AHOME" "$rel" || {
       log "  agent reset: couldn't put $rel back from $keep; keeping it for a retry"; return 1; }
   done
   stale="$keep.stale-$EPOCHSECONDS"
@@ -494,7 +505,12 @@ agent_reset_for_repo() {
     log "  agent reset: couldn't verify $AHOME and $ACACHE are empty; not switching"; return 1; }
   [[ -z $left ]] || return 1
   printf 'wiped\n' > "$keep/.phase"
-  cp -a -- "$keep/." "$AHOME/" 2>/dev/null || { log "  agent reset: couldn't restore $keep into $AHOME; keeping the backup"; return 1; }
+  for rel in "${AGENT_KEEP_FILES[@]}"; do
+    plain_path "$keep" "$rel" && [[ -f $keep/$rel ]] || continue
+    plain_path "$AHOME" "$rel" || continue
+    restore_kept_file "$keep" "$AHOME" "$rel" || {
+      log "  agent reset: couldn't restore $rel from $keep; keeping the backup"; return 1; }
+  done
   rm -f -- "$AHOME/.phase"
   rm -rf -- "$keep"
   write_atomic "$mark" "$repo"
@@ -503,7 +519,7 @@ agent_reset_for_repo() {
 # run (its login and kept config), never its history. Learn mode allows every host, so the real
 # writable data must stay outside that sandbox.
 learn_seed() {
-  local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel f src
+  local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel f src list
   local -a files
   # The sandbox has these dirs writable (and learn mode allows every host): wipe and recreate them
   # so a redirected destination can never make the seed overwrite a host file.
@@ -521,12 +537,22 @@ learn_seed() {
               fi
               # the account store is the login: keyring + .cred records together
               if plain_path "$rd" kilo-uts && [[ -d $rd/kilo-uts ]]; then
-                mapfile -d '' -t files < <(find "$rd/kilo-uts" -maxdepth 1 -type f -print0)
+                list=$(mktemp) || return 1
+                if ! find "$rd/kilo-uts" -maxdepth 1 -type f -print0 > "$list"; then
+                  rm -f -- "$list"; return 1
+                fi
+                mapfile -d '' -t files < "$list" || { rm -f -- "$list"; return 1; }
+                rm -f -- "$list"
                 for src in "${files[@]}"; do cp -p -- "$src" "$ld/kilo-uts/" || return 1; done
               fi ;;
     agy)      if plain_path "$rd" keyrings && [[ -d $rd/keyrings ]]; then
                 mkdir -p "$ld/keyrings" || return 1
-                mapfile -d '' -t files < <(find "$rd/keyrings" -maxdepth 1 -type f -print0)
+                list=$(mktemp) || return 1
+                if ! find "$rd/keyrings" -maxdepth 1 -type f -print0 > "$list"; then
+                  rm -f -- "$list"; return 1
+                fi
+                mapfile -d '' -t files < "$list" || { rm -f -- "$list"; return 1; }
+                rm -f -- "$list"
                 for src in "${files[@]}"; do cp -p -- "$src" "$ld/keyrings/" || return 1; done
               fi ;;
   esac

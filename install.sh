@@ -59,7 +59,8 @@ if [[ $mode == rollback ]]; then
   # A retry may find one or both target files already in place (an interrupted rollback): allow
   # those to differ from HEAD, but nothing else may be dirty, and a hand-edited file we are about
   # to replace is still refused.
-  dirty=$(git diff --name-only HEAD -- . ':(exclude)autopilot.sh' ':(exclude)config.sh' | tr '\n' ' ')
+  dirty=$({ git diff --name-only HEAD -- . ':(exclude)autopilot.sh' ':(exclude)config.sh'
+            git diff --cached --name-only -- . ':(exclude)autopilot.sh' ':(exclude)config.sh'; } | sort -u | tr '\n' ' ')
   [[ -z $dirty ]] || die "uncommitted changes in: $dirty(restore them before a rollback)"
   if ! $script_same; then
     git diff --quiet HEAD -- autopilot.sh ||
