@@ -39,8 +39,9 @@ the worktree, the repo's git data (your clone's config, hooks and refs read-only
 `~/.claude` login and the bot's own files are invisible. Free agents also get untracked secret-bearing files in
 the worktree (`.env*`, keys, `.npmrc`, `.netrc`, credentials, ...) masked inside the sandbox
 (`LEFTOVER_SECRET_GLOBS`); Claude keeps them visible because its tests need `.env`.
-Claude's config dir is a fresh copy of `templates/claude-config` on a tmpfs for every run (the usage probe too),
-thrown away afterwards: nothing a run caches or writes there reaches the next one.
+Claude's config dir is a fresh copy of `templates/claude-config` for every run (the usage probe too),
+thrown away afterwards: nothing a run caches or writes there reaches the next one. By default the copy goes
+on a tmpfs; setting `CLAUDE_CFG_TMPFS` uses that directory instead, even on disk.
 Claude logs in with the **bot's own token** (`state/claude-token`, made with `claude setup-token`; same plan, same
 budget gates). It is handed over on a file descriptor and scrubbed from the commands Claude runs. Without a token
 the Claude fallback is off (you get one notification) and free agents keep working. On top of that,
@@ -112,9 +113,13 @@ Changing the bot: build the new autopilot.sh beside it, `git add` any test or co
 then run install.sh. It refuses while a tick is running, when the tests fail, or when the live file has
 uncommitted edits. Before changing config.sh, stop the timer (`systemctl --user stop pr-autopilot.timer`)
 and wait for any active tick to finish: a tick reads the working copy of config.sh as soon as it starts, and
-the running executable may not understand the new settings. If install.sh fails after config.sh changed,
-restore the previous config (`git stash push -- config.sh` if it was staged) and only then re-enable the
-timer, so no tick reads a config its executable cannot handle. Every tick logs the version it ran as (`=== tick [fix31]`), so a bad tick maps to its install.
+the running executable may not understand the new settings. After install.sh succeeds, run
+`./autopilot.sh migrate-agents` before restarting the timer or running any agent (agent_config creates the
+new Vibe directory, after which the old key cannot be moved automatically). If install.sh fails before its
+commit, restore the previous config (`git stash push -- config.sh` if it was staged) and only then re-enable
+the timer. If it fails after the commit (for example while creating the fixN tag), the new executable and
+config are already installed as a pair: check `git log -1`, keep them together (do not restore only the old
+config), or roll back with `./install.sh --rollback` naming the previous `fixN` tag (for a failed `fix102` install, `--rollback fix101`). Every tick logs the version it ran as (`=== tick [fix31]`), so a bad tick maps to its install.
 
 Labels: `autopilot` (bot PR), `autopilot-ready`, `autopilot-stuck` (5 fix rounds used), `autopilot-needs-human`.
 Put `autopilot-skip` on an issue to keep the bot off it. Add repo names to `EXCLUDE_REPOS` to keep it out entirely.

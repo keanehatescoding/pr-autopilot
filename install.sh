@@ -73,6 +73,10 @@ bash -n autopilot.sh || { restore; die "the installed file failed its syntax che
 
 git add autopilot.sh
 git commit -q -F "$msg" || { restore; git reset -q HEAD -- autopilot.sh; die "commit failed; put $bak back"; }
-git tag -a "$tag" -m "$tag: installed $(date '+%F %T')$([[ $mode == rollback ]] && echo ", a rollback to $rollback"); previous version in $bak"
+if ! git tag -a "$tag" -m "$tag: installed $(date '+%F %T')$([[ $mode == rollback ]] && echo ", a rollback to $rollback"); previous version in $bak"; then
+  echo "install: commit $(git rev-parse --short HEAD) succeeded, but creating tag $tag failed; autopilot.sh and config.sh from this commit are installed together." >&2
+  echo "install: keep them together (do not restore only the old config) or run: $0 --rollback fix$((next - 1))" >&2
+  exit 1
+fi
 echo "install: $tag installed ($(git rev-parse --short HEAD)); previous version in $bak"
 echo "install: the next tick logs \"=== tick [$tag]\"; roll back with: $0 --rollback fix$((next - 1))"

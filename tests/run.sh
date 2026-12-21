@@ -465,17 +465,17 @@ dv() ( # -> "rc discoveries scanned?"
 )
 eq  "discovery, repo unreadable: slot and scan back"   "1 2 no" "$(dv)"
 # a failed free attempt gives the day's slot back too (it opened nothing); Claude's keeps it
-df() ( # <engine> <agent output> -> "discoveries scanned? freefail"
+disc_free_fail() ( # <engine> <agent output> -> "discoveries scanned? freefail"
   DRY_RUN=0; NOW=$EPOCHSECONDS; ENGINE=$1; echo 2 > "$STATE/discoveries-$TODAY"; mkdir -p "$STATE/scanned" "$STATE/freefail"; rm -f "$STATE/scanned/r" "$STATE/freefail/discover-r"
   gh() { [[ "$1 $2" == "repo view" ]] && echo '{"defaultBranchRef":{"name":"main"},"hasDiscussionsEnabled":false}'; return 0; }
   prep_worktree() { WT_DIR=$W; }; prep_deps() { :; }; ensure_labels() { :; }; log() { :; }
   AGENT_OUT=$2; run_agent() { cat >/dev/null; printf '%s' "$AGENT_OUT"; }
   discover r >/dev/null 2>&1; echo "$(discoveries_today) $([[ -e $STATE/scanned/r ]] && echo yes || echo no) $(cat "$STATE/freefail/discover-r" 2>/dev/null)"
 )
-eq  "discovery, free attempt failed: slot back, counted" "2 no 1" "$(df kilo:m1 "")"
-eq  "discovery, free result unusable: slot back"         "2 no 1" "$(df kilo:m1 '{"action":"pr","reason":"r"}')"
-eq  "discovery, Claude attempt failed: slot used"        "3 no " "$(df claude "")"
-eq  "discovery, nothing to do: slot used, repo scanned"  "3 yes " "$(df kilo:m1 '{"action":"none","reason":"r"}')"
+eq  "discovery, free attempt failed: slot back, counted" "2 no 1" "$(disc_free_fail kilo:m1 "")"
+eq  "discovery, free result unusable: slot back"         "2 no 1" "$(disc_free_fail kilo:m1 '{"action":"pr","reason":"r"}')"
+eq  "discovery, Claude attempt failed: slot used"        "3 no " "$(disc_free_fail claude "")"
+eq  "discovery, nothing to do: slot used, repo scanned"  "3 yes " "$(disc_free_fail kilo:m1 '{"action":"none","reason":"r"}')"
 rm -f "$STATE/freefail/discover-r" "$STATE/scanned/r"
 # pick_repo: a repo name with a dot is not a regex (a.b must not count as busy because axb is)
 pr_dot() ( NOW=$EPOCHSECONDS; printf 'a.b\nzz\n' > "$STATE/repos.txt"; rm -rf "$STATE/scanned"; mkdir -p "$STATE/scanned"
@@ -1012,14 +1012,18 @@ if declare -F sandbox_for >/dev/null; then
   cfg_headroom() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
     HOME=$repo/home; mkdir -p "$HOME"; egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
     CLAUDE_CFG_TEMPLATE=$repo/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
-    base=$(claude_cfg_base) || { echo "no-base no-base"; rm -rf "$repo"; return 0; }
-    avail=$(df -Pk "$base" | awk 'NR==2{print $4}'); want=$(( 256 * 1024 ))
+    base=$(claude_cfg_base) || { echo "0 0"; rm -rf "$repo"; return 0; }
+    avail=$(command df -Pk "$base" | awk 'NR==2{print $4}')
+    if ! [[ $avail =~ ^[0-9]+$ ]] || (( avail <= 0 )); then echo "0 0"; rm -rf "$repo"; return 0; fi
+    want=$(( 256 * 1024 ))
     (( want * 2 > avail )) && want=$(( avail / 4 ))
-    sandbox_for "$repo" claude >/dev/null || { echo "failed failed"; rm -rf "$repo"; return 0; }
-    command dd if=/dev/zero of="$CLAUDE_CFG/headroom" bs=1024 count=$want status=none
+    if (( want <= 0 )); then echo "0 0"; rm -rf "$repo"; return 0; fi
+    sandbox_for "$repo" claude >/dev/null || { echo "0 0"; rm -rf "$repo"; return 0; }
+    command dd if=/dev/zero of="$CLAUDE_CFG/headroom" bs=1024 count="$want" status=none || { cleanup_claude_cfg; echo "0 0"; rm -rf "$repo"; return 0; }
     echo "$want $(( $(stat -c %s "$CLAUDE_CFG/headroom") / 1024 ))"
     cleanup_claude_cfg; rm -rf "$repo" )
   read -r want got <<<"$(cfg_headroom)"
+  eq "cfg: the headroom probe got a real tmpfs size" "yes" "$([[ $want =~ ^[0-9]+$ && $want -gt 0 ]] && echo yes || echo no)"
   eq "cfg: $(( want / 1024 )) MB fit in the per-run tmpfs" "$want" "$got"
   # the usage probe gets the same treatment and cleans its copy up itself
   probe_cfg() ( STATE=$(mktemp -d); LOG=$STATE/log; CLAUDE_CFG_TMPFS=$STATE/shm; mkdir -p "$STATE/shm"
@@ -1829,6 +1833,35 @@ kilo_nudge_out() ( root=$(mktemp -d); STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$
   printf '%s|%s|%s' "$rc" "$([[ -f $KILO_LOGIN_MARK ]] && echo marked || echo unmarked)" "$([[ -e $(cool_file kilo:a) ]] && echo cooled || echo nocool)"
   rm -rf "$root" )
 eq "kilo: a sign-out confirmed by the follow-up turn returns 3, not a failed attempt" "3|marked|nocool" "$(kilo_nudge_out)"
+r3_seed() ( d=$(mktemp -d); mkdir -p "$d/rd/keyrings" "$d/rh"; echo key > "$d/rd/keyrings/production.key"
+  cp() { return 1; }; learn_seed agy "$d/rd" "$d/ld" "$d/rh" "$d/lh" && echo seeded || echo refused; command rm -rf "$d" )
+eq "r3: a failed login copy refuses seeding" "refused" "$(r3_seed)"
+r3_status() ( local k; k=$(mktemp); KILO_LOGIN_MARK=$k; FREE_AGENTS=(kilo:x)
+  apply_free_ranking() { :; }; load_prs() { echo '[]'; }; refresh_repos() { :; }; night_report() { :; }
+  show_status 2>/dev/null | grep -F 'Free agent kilo:x:'; rm -f "$k" )
+eq "r3: status reports a benched kilo login as signed out" \
+  "Free agent kilo:x: signed out (run ./autopilot.sh kilo-login)" "$(r3_status)"
+r3_pid() ( st=$(mktemp -d); STATE=$st; mkdir -p "$STATE/egress-learn/kilo"
+  sleep 30 & local sp=$!
+  echo "$sp" > "$STATE/egress-learn/kilo/socat.pid"
+  learn_proxy_stop
+  local alive; if kill -0 "$sp" 2>/dev/null; then alive=alive; else alive=dead; fi
+  kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+  echo "$alive $([[ -e $STATE/egress-learn/kilo/socat.pid ]] && echo kept || echo removed)"
+  rm -rf "$st" )
+eq "r3: learn cleanup does not signal a reused PID and removes its pid file" "alive removed" "$(r3_pid)"
+r3_cool() ( STATE=$(mktemp -d); mkdir -p "$STATE/agentcool"; AGENT_LEARN=1; p=$(cool_file kilo:m); AGENT_LEARN=0
+  echo "${p#$STATE/}"; rm -rf "$STATE" )
+eq "r3: learn cooldowns go to scratch state" "egress-learn/state/agentcool/kilo_m" "$(r3_cool)"
+r3_clean() ( d=$(mktemp -d); mkdir -p "$d/sub"; echo x > "$d/sub/f"; chmod 500 "$d/sub" "$d"
+  CLAUDE_CFG_RUNS=("$d"); cleanup_claude_cfg; printf '%s %s' "$([[ -e $d ]] && echo kept || echo gone)" "${#CLAUDE_CFG_RUNS[@]}"
+  command rm -rf "$d" )
+eq "r3: Claude config cleanup removes unwritable dirs" "gone 0" "$(r3_clean)"
+r3_clean_keep() ( d=$(mktemp -d); CLAUDE_CFG_RUNS=("$d"); rm() { return 1; }
+  cleanup_claude_cfg; printf '%s %s' "$([[ -e $d ]] && echo kept || echo gone)" "${#CLAUDE_CFG_RUNS[@]}"
+  command rm -rf "$d" )
+eq "r3: Claude config cleanup keeps a path it could not remove" "kept 1" "$(r3_clean_keep)"
+has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg' EXIT" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done

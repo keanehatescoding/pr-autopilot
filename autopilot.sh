@@ -494,7 +494,8 @@ agent_reset_for_repo() {
 # run (its login and kept config), never its history. Learn mode allows every host, so the real
 # writable data must stay outside that sandbox.
 learn_seed() {
-  local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel f
+  local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel f src
+  local -a files
   # The sandbox has these dirs writable (and learn mode allows every host): wipe and recreate them
   # so a redirected destination can never make the seed overwrite a host file.
   rm -rf -- "$ld" "$lh" || return 1
@@ -504,13 +505,20 @@ learn_seed() {
   # then import into a sandbox that allows every host.
   case $ag in
     opencode) f="$HOME/.local/share/opencode/auth.json"   # the host login: the sandbox cannot write it
-              [[ -f $f ]] && cp -p -- "$f" "$ld/auth.json" ;;
-    kilo)     mkdir -p "$ld/kilo" "$ld/kilo-uts"
-              plain_path "$rd" kilo/auth.json && [[ -f $rd/kilo/auth.json ]] && cp -p -- "$rd/kilo/auth.json" "$ld/kilo/auth.json"
+              if [[ -f $f ]]; then cp -p -- "$f" "$ld/auth.json" || return 1; fi ;;
+    kilo)     mkdir -p "$ld/kilo" "$ld/kilo-uts" || return 1
+              if plain_path "$rd" kilo/auth.json && [[ -f $rd/kilo/auth.json ]]; then
+                cp -p -- "$rd/kilo/auth.json" "$ld/kilo/auth.json" || return 1
+              fi
               # the account store is the login: keyring + .cred records together
-              if plain_path "$rd" kilo-uts && [[ -d $rd/kilo-uts ]]; then find "$rd/kilo-uts" -maxdepth 1 -type f -exec cp -p -- {} "$ld/kilo-uts/" \;; fi ;;
+              if plain_path "$rd" kilo-uts && [[ -d $rd/kilo-uts ]]; then
+                mapfile -d '' -t files < <(find "$rd/kilo-uts" -maxdepth 1 -type f -print0)
+                for src in "${files[@]}"; do cp -p -- "$src" "$ld/kilo-uts/" || return 1; done
+              fi ;;
     agy)      if plain_path "$rd" keyrings && [[ -d $rd/keyrings ]]; then
-                mkdir -p "$ld/keyrings" && find "$rd/keyrings" -maxdepth 1 -type f -exec cp -p -- {} "$ld/keyrings/" \;
+                mkdir -p "$ld/keyrings" || return 1
+                mapfile -d '' -t files < <(find "$rd/keyrings" -maxdepth 1 -type f -print0)
+                for src in "${files[@]}"; do cp -p -- "$src" "$ld/keyrings/" || return 1; done
               fi ;;
   esac
   for rel in "${AGENT_KEEP_FILES[@]}"; do
@@ -764,8 +772,12 @@ claude_cfg_base() { # print the tmpfs to put per-run configs on (the one with th
   [[ -n $best ]] && printf '%s\n' "$best"
 }
 sweep_claude_cfg() { # <base>: drop copies left by a run killed before its cleanup
-  find "$1" -mindepth 1 -maxdepth 1 -type d -name "pr-autopilot-claude-$UID.*" \
-    -mmin +"${CLAUDE_CFG_KEEP_MIN:-1440}" -exec rm -rf -- {} + 2>/dev/null
+  local d
+  while IFS= read -r -d '' d; do
+    chmod -R u+w -- "$d" 2>/dev/null
+    rm -rf -- "$d" 2>/dev/null || log "  couldn't remove an old Claude config copy: $d"
+  done < <(find "$1" -mindepth 1 -maxdepth 1 -type d -name "pr-autopilot-claude-$UID.*" \
+             -mmin +"${CLAUDE_CFG_KEEP_MIN:-1440}" -print0 2>/dev/null)
 }
 claude_cfg_copy() { # make one fresh writable copy of the template and print its path
   local b d
@@ -782,9 +794,15 @@ claude_cfg_new() { # for sandbox_for: a per-run copy, cleaned by the next one or
   CLAUDE_CFG_RUNS+=("$CLAUDE_CFG")
 }
 cleanup_claude_cfg() {
-  local d
-  for d in "${CLAUDE_CFG_RUNS[@]}"; do [[ -n $d ]] && rm -rf -- "${d:?}"; done
-  CLAUDE_CFG_RUNS=() CLAUDE_CFG=
+  local d keep=()
+  for d in "${CLAUDE_CFG_RUNS[@]}"; do
+    [[ -n $d ]] || continue
+    chmod -R u+w -- "$d" 2>/dev/null
+    if rm -rf -- "${d:?}"; then continue; fi
+    log "  couldn't remove Claude config copy $d; keeping it for the next cleanup"
+    keep+=("$d")
+  done
+  CLAUDE_CFG_RUNS=("${keep[@]}") CLAUDE_CFG=
 }
 
 sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy); deps = a dependency install (the registry proxy,
@@ -999,7 +1017,11 @@ AGY_RESUMES="${AGY_RESUMES:-4}"   # agy ends a headless run when it denies a com
 
 # cool_file <agent:model>: cooldowns are per model, not per agent, so one opencode model running
 # out of free quota does not bench the other opencode models (2026-11-09: deepseek -> beam)
-cool_file() { local k=${1//\//_}; printf '%s' "$STATE/agentcool/${k//:/_}"; }
+cool_file() {
+  local k=${1//\//_} d="$STATE/agentcool"
+  [[ ${AGENT_LEARN:-0} == 1 ]] && d="$STATE/egress-learn/state/agentcool"   # a learn run never touches production cooldowns
+  printf '%s' "$d/${k//:/_}"
+}
 
 # free_cmd <agent> <model> [session] [schema]: the agent's headless command line -> FREE_CMD
 # The prompt goes on stdin. agy takes it as an NDJSON message (`-p -` is the literal prompt "-":
@@ -2964,16 +2986,25 @@ learned_hosts() { # <agent>: anchored patterns for every host it asked its learn
     $GREP -vxE 'localhost|127\.0\.0\.1' | sort -u | sed 's/\./\\./g; s/^/^/; s/$/\$/'
 }
 learn_proxy_stop() { # stop every daemon of the learning proxies (their own dirs, never a real sandbox's)
-  local a p
+  local a p f pid cmd
   for a in opencode kilo agy vibe claude; do
     for p in tinyproxy.pid socat.pid; do
-      [[ -f $STATE/egress-learn/$a/$p ]] && kill "$(cat "$STATE/egress-learn/$a/$p")" 2>/dev/null
+      f="$STATE/egress-learn/$a/$p"
+      [[ -f $f ]] || continue
+      pid=$(cat "$f" 2>/dev/null)
+      if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+        # Only signal our own proxy: a stale pid file may name a reused PID.
+        [[ $cmd == *"$STATE/egress-learn/$a/"* ]] && kill "$pid" 2>/dev/null || true
+      fi
+      rm -f -- "$f"
     done
   done
 }
 learn_cleanup() { # stop the proxies and delete the login copies; the proxy logs stay
   local d="$STATE/egress-learn/state"
   learn_proxy_stop
+  cleanup_claude_cfg
   [[ -d $d ]] && chmod -R u+w -- "$d" 2>/dev/null
   rm -rf -- "$d" "$STATE/egress-learn/seeded" || log "  learn-hosts: couldn't delete $d; it holds login copies, remove it by hand"
 }
@@ -2997,6 +3028,7 @@ learn_hosts() { # run the selftest behind logging proxies, then print each agent
   trap 'exit 130' INT TERM
   learn_cleanup   # an earlier run's copies, even ones it left unwritable
   rm -rf -- "$STATE/egress-learn" || { echo "couldn't clear $STATE/egress-learn; remove it by hand"; return 1; }
+  mkdir -p "$STATE/egress-learn/state/agentcool" || { echo "couldn't create $STATE/egress-learn/state"; return 1; }
   AGENT_LEARN=1   # diagnostic routing is chosen here, and nowhere else
   local old_mark=${KILO_LOGIN_MARK:-} old_ok=${KILO_LOGIN_OK:-}
   KILO_LOGIN_MARK="$STATE/egress-learn/kilo-signed-out" KILO_LOGIN_OK="$STATE/egress-learn/kilo-login-ok"   # a learn run never speaks for the real lane
@@ -3759,7 +3791,7 @@ show_status() {
   local s a c prs open parked r last busy first=1 nr
   nr=$(night_report); [[ -n $nr ]] && echo "$nr"
   for s in "${FREE_AGENTS[@]}"; do c=$(cat "$(cool_file "$s")" 2>/dev/null || echo 0)
-    echo "Free agent $s: $(if (( c > NOW )); then echo "cooling until $(date -d "@$c" +%H:%M)"; elif agy_capped "$s"; then echo "agy daily cap reached"; else echo ready; fi)"; done
+    echo "Free agent $s: $(if [[ ${s%%:*} == kilo && -f $KILO_LOGIN_MARK ]]; then echo "signed out (run ./autopilot.sh kilo-login)"; elif (( c > NOW )); then echo "cooling until $(date -d "@$c" +%H:%M)"; elif agy_capped "$s"; then echo "agy daily cap reached"; else echo ready; fi)"; done
   # A reading taken before a reset is history: say so rather than show old numbers as current.
   [[ -f $STATE/usage.json ]] && jq -r --argjson now "$NOW" '"Last usage reading (\(.t|strflocaltime("%m-%d %H:%M"))): " +
     (if (.seven_reset // 0) <= $now then "taken before the weekly reset (\(.seven_reset|strflocaltime("%m-%d %H:%M"))); the next Claude run reads it again"
@@ -3810,6 +3842,7 @@ model_refresh() {
   exec 8>&-; return 0
 }
 main() {
+trap 'cleanup_claude_cfg' EXIT
 case "${1:-tick}" in
   tick)   tick ;;
   usage)  lock_cli; probe_usage | jq . ;;
