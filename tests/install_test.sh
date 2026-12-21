@@ -68,6 +68,58 @@ eq  "rollback: tagged as next"       fix3 "$(git describe --match 'fix[0-9]*')"
 has "rollback: default message"      "Roll back to fix1" "$(git log -1 --format=%s)"
 eq  "rollback: backup of v2"         v2 "$(bash state/autopilot.sh.bak2)"
 eq  "rollback: no temp file left"    "" "$(ls ./*.new 2>/dev/null)"
+# an interrupted rollback that already replaced the script must still be completable by retrying
+git show fix2:autopilot.sh > autopilot.sh
+out=$(inst --rollback fix2)
+eq  "rollback retry: wiki config restored" "X=2" "$(cat config.sh)"
+eq  "rollback retry: script target"  v2 "$(./autopilot.sh)"
+eq  "rollback retry: tagged as next" fix4 "$(git describe --match 'fix[0-9]*')"
+has "rollback retry: accepted the same script" "fix4 installed" "$out"
+out=$(inst --rollback fix2)
+has "rollback: already at target is a no-op" "already at fix2" "$out"
+eq  "rollback: no-op adds no tag"    fix4 "$(git describe --match 'fix[0-9]*')"
+# both files replaced but the commit was interrupted: retrying commits and tags them
+git show fix1:autopilot.sh > autopilot.sh; git show fix1:config.sh > config.sh
+out=$(inst --rollback fix1)
+eq  "rollback retry after both swaps: tagged" fix5 "$(git describe --match 'fix[0-9]*')"
+eq  "rollback retry after both swaps: target files" "v1/X=1" "$(./autopilot.sh)/$(cat config.sh)"
+out=$(FAKE_STATE=active inst --rollback fix1)
+has "rollback: active timer refused" "stop pr-autopilot.timer" "$out"
+mkdir -p state/unpushed; echo '{}' > state/unpushed/wait.json
+out=$(inst --rollback fix1)
+has "rollback: queued saved work refused" "saved work is waiting in state/unpushed" "$out"
+eq  "rollback: queued saved work not installed" fix5 "$(git describe --match 'fix[0-9]*')"
+rm -rf state/unpushed
+# if replacing config.sh fails, both files come back from the pre-rollback backups
+ver v2 > c/fix6.sh; echo 'X=2' > config.sh; git add config.sh
+out=$(inst c/fix6.sh msg)
+eq  "prep failed rollback: tagged"  fix6 "$(git describe --match 'fix[0-9]*')"
+FB=$T/.work/failbin
+rm -rf "$FB"; mkdir -p "$FB"
+cat > "$FB/mv" <<'SH'
+#!/bin/bash
+if [[ -n ${FAIL_MV:-} && -e $FAIL_MV && $1 == config.sh.new && $2 == config.sh ]]; then rm -f "$FAIL_MV"; exit 1; fi
+exec /usr/bin/mv "$@"
+SH
+cat > "$FB/chmod" <<'SH'
+#!/bin/bash
+if [[ -n ${FAIL_CHMOD:-} && -e $FAIL_CHMOD && $1 == --reference=config.sh && $2 == config.sh.new ]]; then rm -f "$FAIL_CHMOD"; exit 1; fi
+exec /usr/bin/chmod "$@"
+SH
+chmod +x "$FB/mv" "$FB/chmod"
+touch "$FB/mv-once"
+out=$(PATH="$FB:$PATH" FAIL_MV="$FB/mv-once" ./install.sh --rollback fix1 2>&1)
+has "rollback: config mv failure reports" "couldn't replace config.sh" "$out"
+eq  "rollback: config mv failure restores script" v2 "$(./autopilot.sh)"
+eq  "rollback: config mv failure restores config" "X=2" "$(cat config.sh)"
+eq  "rollback: config mv failure adds no tag" fix6 "$(git describe --match 'fix[0-9]*')"
+touch "$FB/chmod-once"
+out=$(PATH="$FB:$PATH" FAIL_CHMOD="$FB/chmod-once" ./install.sh --rollback fix1 2>&1)
+has "rollback: config chmod failure reports" "couldn't set config.sh permissions" "$out"
+eq  "rollback: config chmod failure restores script" v2 "$(./autopilot.sh)"
+eq  "rollback: config chmod failure restores config" "X=2" "$(cat config.sh)"
+eq  "rollback: config chmod failure adds no tag" fix6 "$(git describe --match 'fix[0-9]*')"
+rm -rf "$FB"
 has "rollback: unknown tag refused"  "no tag fix99" "$(inst --rollback fix99)"
 
 echo "$PASS passed, ${#FAILS[@]} failed  (install.sh)"

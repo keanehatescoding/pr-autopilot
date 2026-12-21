@@ -1867,6 +1867,24 @@ r4_migrate_recover() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$STATE/agent
   echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo wiped > "$AGENT_ROOT/vibe/.keep/.phase"
   migrate_agents >/dev/null; cat "$AGENT_ROOT/vibe/home/.vibe/.env"; rm -rf "$st" )
 eq "r4: migrate-agents recovers a pending agent reset before moving" "KEY" "$(r4_migrate_recover)"
+r5_keep_regen() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$STATE/agents
+  mkdir -p "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home/.vibe" "$AGENT_ROOT/vibe/cache"
+  echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo OLD > "$AGENT_ROOT/vibe/.keep/.vibe/config.toml"
+  echo wiped > "$AGENT_ROOT/vibe/.keep/.phase"; echo NEW > "$AGENT_ROOT/vibe/home/.vibe/config.toml"
+  agent_dirs vibe; agent_reset_recover vibe
+  printf '%s|%s|%s' "$(cat "$AGENT_ROOT/vibe/home/.vibe/.env")" "$(cat "$AGENT_ROOT/vibe/home/.vibe/config.toml")" "$([[ -e $AGENT_ROOT/vibe/.keep ]] && echo kept || echo gone)"
+  rm -rf "$st" )
+eq "r5: wiped recovery restores missing kept files without overwriting regenerated ones" "KEY|NEW|gone" "$(r5_keep_regen)"
+r6_cfg_subshell() ( st=$(mktemp -d); mkdir -p "$st/shm" "$st/template"
+  CLAUDE_CFG_TMPFS=$st/shm CLAUDE_CFG_TEMPLATE=$st/template
+  echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+  p=$( cfg=$(claude_cfg_copy) || exit; CLAUDE_CFG_RUNS+=("$cfg"); printf '%s' "$cfg" )
+  before=$([[ -d $p ]] && echo kept || echo gone)
+  cleanup_claude_cfg
+  after=$([[ -e $p ]] && echo kept || echo gone)
+  printf '%s %s %s' "$before" "$after" "${#CLAUDE_CFG_RUNS[@]}"
+  rm -rf "$st" )
+eq "r6: parent cleanup removes a copy registered only in a subshell" "kept gone 0" "$(r6_cfg_subshell)"
 
 has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg' EXIT" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 

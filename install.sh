@@ -38,10 +38,16 @@ if [[ $mode == rollback ]]; then
   git rev-parse -q --verify "refs/tags/$rollback" >/dev/null || die "no tag $rollback"
   [[ $(systemctl --user show -p ActiveState --value pr-autopilot.timer 2>/dev/null || echo unknown) == active ]] &&
     die "stop pr-autopilot.timer before a rollback: it restores config.sh too"
+  if [[ -n $(find state/unpushed -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]]; then
+    die "saved work is waiting in state/unpushed; let the bot replay it (or move it aside) before rolling back: an older executable cannot read the newer kilo secret history"
+  fi
   cand=autopilot.sh.new
   git show "$rollback:autopilot.sh" > "$cand"
   git show "$rollback:config.sh" > config.sh.new || die "no config.sh in $rollback"
   bash -n config.sh.new || die "syntax error in $rollback:config.sh"
+  script_same=false config_same=false
+  cmp -s "$cand" autopilot.sh && script_same=true
+  cmp -s config.sh.new config.sh && config_same=true
 else
   [[ -f $cand ]] || die "no such file: $cand"
   b=$(basename "$cand")
@@ -49,9 +55,29 @@ else
 fi
 bash -n "$cand" || die "syntax error in $cand"
 [[ $(tail -1 "$cand") == 'main "$@"; exit $?' ]] || die "$cand does not end in the main call"
-cmp -s "$cand" autopilot.sh && die "the candidate is the same as the live autopilot.sh"
-git diff --quiet HEAD -- autopilot.sh || die "the live autopilot.sh has changes that aren't committed; commit or restore them first"
-git diff --quiet || die "unstaged changes in: $(git diff --name-only | tr '\n' ' ')(git add what belongs to this install, restore the rest)"
+if [[ $mode == rollback ]]; then
+  # A retry may find one or both target files already in place (an interrupted rollback): allow
+  # those to differ from HEAD, but nothing else may be dirty, and a hand-edited file we are about
+  # to replace is still refused.
+  dirty=$(git diff --name-only HEAD -- . ':(exclude)autopilot.sh' ':(exclude)config.sh' | tr '\n' ' ')
+  [[ -z $dirty ]] || die "uncommitted changes in: $dirty(restore them before a rollback)"
+  if ! $script_same; then
+    git diff --quiet HEAD -- autopilot.sh ||
+      die "the live autopilot.sh has changes that aren't committed; commit or restore them first"
+  fi
+  if ! $config_same; then
+    git diff --quiet HEAD -- config.sh ||
+      die "config.sh has changes that aren't committed; commit or restore them first"
+  fi
+  if $script_same && $config_same && git diff --quiet HEAD -- autopilot.sh config.sh; then
+    echo "install: already at $rollback; autopilot.sh and config.sh match"
+    exit
+  fi
+else
+  cmp -s "$cand" autopilot.sh && die "the candidate is the same as the live autopilot.sh"
+  git diff --quiet HEAD -- autopilot.sh || die "the live autopilot.sh has changes that aren't committed; commit or restore them first"
+  git diff --quiet || die "unstaged changes in: $(git diff --name-only | tr '\n' ' ')(git add what belongs to this install, restore the rest)"
+fi
 untracked=$(git ls-files --others --exclude-standard | head -5 | tr '\n' ' ')
 [[ -z $untracked ]] || die "untracked files: ${untracked}(git add what belongs to this install; delete or ignore the rest)"
 
@@ -79,14 +105,29 @@ restore() {
   [[ -n $config_bak ]] || return 0
   cp -p "$config_bak" config.sh.new && mv config.sh.new config.sh
 }
-[[ $cand -ef autopilot.sh.new ]] || cp "$cand" autopilot.sh.new
-chmod --reference=autopilot.sh autopilot.sh.new && mv autopilot.sh.new autopilot.sh   # atomic: a starting tick reads old or new, never half
-if [[ -n $config_bak ]]; then
-  chmod --reference=config.sh config.sh.new && mv config.sh.new config.sh
+if [[ $mode != rollback ]] || ! $script_same; then
+  [[ $cand -ef autopilot.sh.new ]] || cp "$cand" autopilot.sh.new
+  if ! { chmod --reference=autopilot.sh autopilot.sh.new && mv autopilot.sh.new autopilot.sh; }; then   # atomic: a starting tick reads old or new, never half
+    restore; die "couldn't replace autopilot.sh; put $bak back"
+  fi
+fi
+if [[ -n $config_bak ]] && ! $config_same; then
+  if ! chmod --reference=config.sh config.sh.new; then
+    restore; die "couldn't set config.sh permissions; put $bak and $config_bak back"
+  fi
+  if ! mv config.sh.new config.sh; then
+    restore; die "couldn't replace config.sh; put $bak and $config_bak back"
+  fi
 fi
 bash -n autopilot.sh || { restore; die "the installed file failed its syntax check; put $bak back"; }
 
-git add autopilot.sh ${config_bak:+config.sh}
+git add autopilot.sh ${config_bak:+config.sh} || {
+  restore; git reset -q HEAD -- autopilot.sh ${config_bak:+config.sh} 2>/dev/null
+  die "couldn't stage the install; restored the previous files"; }
+if git diff --cached --quiet; then
+  echo "install: already at $rollback; nothing to commit"
+  exit
+fi
 git commit -q -F "$msg" || { restore; git reset -q HEAD -- autopilot.sh ${config_bak:+config.sh}; die "commit failed; put $bak back"; }
 if ! git tag -a "$tag" -m "$tag: installed $(date '+%F %T')$([[ $mode == rollback ]] && echo ", a rollback to $rollback"); previous version in $bak"; then
   echo "install: commit $(git rev-parse --short HEAD) succeeded, but creating tag $tag failed; autopilot.sh and config.sh from this commit are installed together." >&2

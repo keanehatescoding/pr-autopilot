@@ -440,9 +440,18 @@ agent_reset_recover() {
   phase=$(cat "$keep/.phase" 2>/dev/null)
   left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null); frc=$?
   if [[ $phase == wiped ]] || { [[ -z $phase ]] && (( frc == 0 )) && [[ -z $left ]]; }; then
-    # The wipe had finished, so the backup is complete: put it back.
-    cp -a -- "$keep/." "$AHOME/" && rm -rf -- "$keep" && rm -f -- "$AHOME/.phase" || {
-      log "  agent reset: couldn't restore $keep; keeping it"; return 1; }
+    # The wipe had finished, so the backup is complete. Restore only kept files missing from the
+    # live home: agent_config may already have regenerated .vibe/config.toml while the reset was
+    # pending, and that newer file must not be overwritten by the backup.
+    for rel in "${AGENT_KEEP_FILES[@]}"; do
+      plain_path "$keep" "$rel" && [[ -f $keep/$rel ]] || continue
+      plain_path "$AHOME" "$rel" || continue
+      [[ -e $AHOME/$rel ]] && continue
+      mkdir -p -- "$AHOME/$(dirname "$rel")" && cp -p -- "$keep/$rel" "$AHOME/$rel" || {
+        log "  agent reset: couldn't put $rel back from $keep; keeping it for a retry"; return 1; }
+    done
+    rm -rf -- "$keep" && rm -f -- "$AHOME/.phase" || {
+      log "  agent reset: couldn't clean up $keep; keeping it"; return 1; }
     return 0
   fi
   # The wipe may be partial. Put back what the live home has already lost (never through a
@@ -789,7 +798,9 @@ claude_cfg_copy() { # make one fresh writable copy of the template and print its
   local b d
   [[ -d $CLAUDE_CFG_TEMPLATE ]] || return 1
   b=$(claude_cfg_base) || return 1
-  d=$(mktemp -d "$b/pr-autopilot-claude-$UID.XXXXXX") || return 1
+  # Include this shell's PID: $$ stays the same inside command substitutions, so the parent's
+  # EXIT cleanup can find a copy whose registering subshell was killed before its own cleanup.
+  d=$(mktemp -d "$b/pr-autopilot-claude-$UID.$$.XXXXXX") || return 1
   if ! cp -a "$CLAUDE_CFG_TEMPLATE/." "$d/"; then rm -rf -- "$d"; return 1; fi
   sweep_claude_cfg "$b"
   printf '%s\n' "$d"
@@ -800,13 +811,28 @@ claude_cfg_new() { # for sandbox_for: a per-run copy, cleaned by the next one or
   CLAUDE_CFG_RUNS+=("$CLAUDE_CFG")
 }
 cleanup_claude_cfg() {
-  local d keep=()
+  local d b k found keep=() prefix="pr-autopilot-claude-$UID.$$."
   for d in "${CLAUDE_CFG_RUNS[@]}"; do
     [[ -n $d ]] || continue
     chmod -R u+w -- "$d" 2>/dev/null
     if rm -rf -- "${d:?}"; then continue; fi
     log "  couldn't remove Claude config copy $d; keeping it for the next cleanup"
     keep+=("$d")
+  done
+  # Also clean copies created inside command substitutions: their array append never reached
+  # this shell, so match this tick's PID prefix in every tmpfs base it could have used.
+  for b in "${CLAUDE_CFG_TMPFS:-}" "${XDG_RUNTIME_DIR:-}" /dev/shm "${TMPDIR:-}" /tmp; do
+    [[ -n $b && -d $b ]] || continue
+    while IFS= read -r -d '' d; do
+      [[ -e $d || -L $d ]] || continue
+      found=0
+      for k in "${keep[@]}"; do [[ $k == "$d" ]] && { found=1; break; }; done
+      (( found )) && continue
+      chmod -R u+w -- "$d" 2>/dev/null
+      if rm -rf -- "${d:?}"; then continue; fi
+      log "  couldn't remove Claude config copy $d; keeping it for the next cleanup"
+      keep+=("$d")
+    done < <(find "$b" -mindepth 1 -maxdepth 1 -type d -name "$prefix*" -print0 2>/dev/null)
   done
   CLAUDE_CFG_RUNS=("${keep[@]}") CLAUDE_CFG=
 }
