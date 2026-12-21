@@ -1907,6 +1907,30 @@ r6_seed_absent() ( d=$(mktemp -d); mkdir -p "$d/rd" "$d/ld" "$d/lh"
   learn_seed kilo "$d/rd" "$d/ld" "$d/rh" "$d/lh"; echo $?
   command rm -rf "$d" )
 eq "r6: absent optional login sources still allow seeding" "0" "$(r6_seed_absent)"
+r6_hosts_err() ( st=$(mktemp -d); STATE=$st; AGENT_PROXY_SOCK=sentinel
+  agent_hosts() { return 1; }
+  egress_start() { echo started; }
+  rc=0; agent_proxy_start opencode 0 || rc=$?
+  echo "$rc $AGENT_PROXY_SOCK"
+  rm -rf "$st" )
+eq "r6: an allowlist error refuses to start the proxy" "1 sentinel" "$(r6_hosts_err)"
+r6_hosts_blank() ( st=$(mktemp -d); STATE=$st
+  agent_hosts() { printf '\n\n'; }
+  egress_start() { echo "$#"; }
+  agent_proxy_start opencode 0; echo $?
+  rm -rf "$st" )
+eq "r6: blank allowlist lines are skipped and start a deny-all proxy" $'2\n0' "$(r6_hosts_blank)"
+r6_egress_pid_reuse() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; mkdir -p "$st/egress/opencode"
+  local t s; command sleep 30 & t=$!; command sleep 30 & s=$!
+  echo "$t" > "$st/egress/opencode/tinyproxy.pid"; echo "$s" > "$st/egress/opencode/socat.pid"
+  tinyproxy() { :; }; socat() { :; }; sleep() { :; }
+  egress_start "$st/egress/opencode" $(( 20000 + RANDOM % 5000 )) '^x$' >/dev/null 2>&1 || true
+  local a=dead b=dead
+  kill -0 "$t" 2>/dev/null && a=alive
+  kill -0 "$s" 2>/dev/null && b=alive
+  kill "$t" "$s" 2>/dev/null; wait "$t" "$s" 2>/dev/null
+  echo "$a $b"; rm -rf "$st" )
+eq "r6: egress restart does not signal PIDs reused from its pid files" "alive alive" "$(r6_egress_pid_reuse)"
 
 has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg' EXIT" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 

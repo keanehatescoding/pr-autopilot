@@ -95,7 +95,9 @@ ntfy app. The topic is stored in `state/ntfy-topic`, outside the repo, because a
     ./autopilot.sh usage               # read plan usage now
     DRY_RUN=1 ./autopilot.sh tick      # show decisions, change nothing
     ./autopilot.sh selftest            # run each free agent in a throwaway repo; checks the sandbox holds (incl. a canary file outside it)
-    ./autopilot.sh learn-hosts         # learn each agent's egress hosts behind a logging proxy; paste the reviewed list into config.sh
+    ./autopilot.sh learn-hosts         # learn each agent's egress hosts behind a logging proxy; merge the reviewed
+                                       # hosts into the existing config.sh arrays (keep required ones, e.g. agy's
+                                       # oauth2.googleapis.com refresh host), never replace them with observations alone
     ./autopilot.sh notify-test         # send a test notification
     ./autopilot.sh set-claude-token    # save the bot's Claude token (from `claude setup-token`) and test it
     ./autopilot.sh kilo-login         # sign kilo in for the bot only, inside its sandbox (the bot's own account store)
@@ -136,9 +138,10 @@ recovery before moving state back); it keeps an existing destination instead of 
 retried after an interruption. If it refuses or fails before its commit after you moved the agent state,
 run `./autopilot.sh migrate-agents` to move the layout back for the still-installed executable; resolve any
 `kept ... (already exists)` conflict first and verify the logins. After the rollback run
-`./autopilot.sh doctor` and also check each required agent login explicitly, including Vibe's key in
-`state/agents/vibe/home/.vibe/.env` and Kilo's account store; doctor can skip an absent key. Restore or
-provision any missing login, then start the timer. Every tick logs the version it ran as
+`./autopilot.sh doctor` and also check each required agent login explicitly, including Vibe's key
+(`state/agents/vibe/home/.vibe/.env` for the per-agent layout, or `state/agent-home/.vibe/.env`
+after `migrate-agents --revert` for an older shared-layout target) and Kilo's account store; doctor
+can skip an absent key. Restore or provision any missing login, then start the timer. Every tick logs the version it ran as
 (`=== tick [fix31]`), so a bad tick maps to its install.
 
 Labels: `autopilot` (bot PR), `autopilot-ready`, `autopilot-stuck` (5 fix rounds used), `autopilot-needs-human`.

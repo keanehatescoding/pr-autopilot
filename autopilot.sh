@@ -727,17 +727,26 @@ agent_proxy_port() { # <agent>: its own host port (none gets one after the agent
   for i in "${!AGENT_NAMES[@]}"; do [[ ${AGENT_NAMES[i]} == "$1" ]] && { echo $(( AGENT_PROXY_PORT_BASE + i )); return 0; }; done
   return 1
 }
+egress_pid_matches() { # <pid> <marker>: true when the PID is alive and its command line names our daemon's file
+  local pid=${1:-} marker=${2:-} cmd
+  [[ $pid =~ ^[0-9]+$ && -n $marker ]] || return 1
+  cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+  [[ -n $cmd && $cmd == *"$marker"* ]]
+}
 egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restarts a host proxy and its socket in <dir>; returns 1 when they don't come up
   local dir=$1 port=$2 i pid old; shift 2
   egress_filter "$dir" "$@"
   if ! cmp -s "$dir/allow.new" "$dir/allow.txt" 2>/dev/null || ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     mv "$dir/allow.new" "$dir/allow.txt"
     old=$(cat "$dir/tinyproxy.pid" 2>/dev/null)
-    if [[ -n $old ]]; then
+    if egress_pid_matches "$old" "$dir/tinyproxy.conf"; then
       kill "$old" 2>/dev/null || true
       # Wait for the old listener to release the port. Launching immediately raced its socket
       # close: the new daemon failed to bind while the port probe still saw the dying one.
-      for i in $(seq 40); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
+      for i in $(seq 40); do
+        if ! kill -0 "$old" 2>/dev/null || ! egress_pid_matches "$old" "$dir/tinyproxy.conf"; then break; fi
+        sleep 0.05
+      done
     fi
     printf '%s\n' "Port $port" "Listen 127.0.0.1" "Allow 127.0.0.1" "Timeout 60" "MaxClients 20" "PidFile \"$dir/tinyproxy.pid\"" \
       "LogFile \"$dir/tinyproxy.log\"" "FilterDefaultDeny Yes" "Filter \"$dir/allow.txt\"" "FilterExtended Yes" \
@@ -746,8 +755,8 @@ egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restar
     for i in $(seq 40); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.05; done
   else rm -f "$dir/allow.new"; fi
   pid=$(cat "$dir/socat.pid" 2>/dev/null)
-  if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null || [[ ! -S $dir/proxy.sock ]]; then
-    [[ -n $pid ]] && kill "$pid" 2>/dev/null
+  if [[ -z $pid ]] || ! egress_pid_matches "$pid" "$dir/proxy.sock" || [[ ! -S $dir/proxy.sock ]]; then
+    if egress_pid_matches "$pid" "$dir/proxy.sock"; then kill "$pid" 2>/dev/null; fi
     rm -f "$dir/proxy.sock"
     socat UNIX-LISTEN:"$dir/proxy.sock",fork,unlink-early,mode=600 TCP:127.0.0.1:$port </dev/null 8>&- 9>&- >>"$LOG" 2>&1 &
     echo $! > "$dir/socat.pid"
@@ -758,14 +767,15 @@ egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restar
   return 1
 }
 agent_proxy_start() { # <agent> [learn]: start that agent's own filtered proxy; sets AGENT_PROXY_SOCK
-  local ag=${1:-} learn=${2:-${AGENT_LEARN:-0}} dir port
+  local ag=${1:-} learn=${2:-${AGENT_LEARN:-0}} dir port hosts_out h
   local -a hosts=()
   agent_proxy_port "$ag" >/dev/null || return 1
   dir="$STATE/egress/$ag"; port=$(agent_proxy_port "$ag")
   # Learning logs every host with a ".*" filter. It must never rewrite the filter of the proxy a
   # real sandbox for the same agent is using, so it gets its own directory, socket and port.
   if (( learn )); then dir="$STATE/egress-learn/$ag"; port=$(( port + 100 )); fi
-  while IFS= read -r h; do hosts+=("$h"); done < <(agent_hosts "$ag" "$learn")
+  hosts_out=$(agent_hosts "$ag" "$learn") || return 1
+  while IFS= read -r h; do [[ -n $h ]] && hosts+=("$h"); done <<<"$hosts_out"
   if (( ${#hosts[@]} )); then egress_start "$dir" "$port" "${hosts[@]}" || return 1
   else egress_start "$dir" "$port" || return 1; fi
   AGENT_PROXY_SOCK="$dir/proxy.sock"

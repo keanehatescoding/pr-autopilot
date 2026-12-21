@@ -66,6 +66,18 @@ out=$(inst --rollback fix1 msg)
 has "staged-only change: refused"    "uncommitted changes in: notes.txt" "$out"
 eq  "staged-only change: not installed" v2 "$(./autopilot.sh)"
 git reset -q HEAD -- notes.txt; git restore --source=HEAD --worktree notes.txt
+# staged target edits (worktree restored to HEAD) must not be discarded by a rollback
+echo 'X=custom' > config.sh; git add config.sh; git restore --source=HEAD --worktree config.sh
+out=$(inst --rollback fix1 msg)
+has "rollback: staged config edit refused" "config.sh has staged changes that aren't committed and don't match fix1" "$out"
+eq  "rollback: staged config edit not installed" v2 "$(./autopilot.sh)"
+eq  "rollback: staged config edit kept" "X=2" "$(cat config.sh)"
+git reset -q HEAD -- config.sh; git restore --source=HEAD --worktree config.sh
+echo '# staged custom' >> autopilot.sh; git add autopilot.sh; git restore --source=HEAD --worktree autopilot.sh
+out=$(inst --rollback fix1 msg)
+has "rollback: staged script edit refused" "autopilot.sh has staged changes that aren't committed and don't match fix1" "$out"
+eq  "rollback: staged script edit not installed" v2 "$(./autopilot.sh)"
+git reset -q HEAD -- autopilot.sh; git restore --source=HEAD --worktree autopilot.sh
 out=$(FAKE_TESTS=fail inst --rollback fix1)        # rollbacks skip the tests
 eq  "rollback: v1 is live again"     v1 "$(./autopilot.sh)"
 eq  "rollback: matching config restored" "X=1" "$(cat config.sh)"
@@ -97,8 +109,15 @@ out=$(inst --rollback fix1)
 has "rollback: queued saved work refused" "saved work is waiting in state/unpushed" "$out"
 eq  "rollback: queued saved work not installed" fix5 "$(git describe --match 'fix[0-9]*')"
 rm -rf state/unpushed
+# a staged-only custom autopilot.sh (worktree restored to HEAD) is protected on a normal install
+ver v2 > c/fix6.sh
+echo '# staged custom' >> autopilot.sh; git add autopilot.sh; git restore --source=HEAD --worktree autopilot.sh
+out=$(inst c/fix6.sh msg)
+has "install: staged target edit refused" "autopilot.sh has staged changes that aren't committed" "$out"
+eq  "install: staged target edit not installed" fix5 "$(git describe --match 'fix[0-9]*')"
+git reset -q HEAD -- autopilot.sh; git restore --source=HEAD --worktree autopilot.sh
 # if replacing config.sh fails, both files come back from the pre-rollback backups
-ver v2 > c/fix6.sh; echo 'X=2' > config.sh; git add config.sh
+echo 'X=2' > config.sh; git add config.sh
 out=$(inst c/fix6.sh msg)
 eq  "prep failed rollback: tagged"  fix6 "$(git describe --match 'fix[0-9]*')"
 FB=$T/.work/failbin
@@ -128,6 +147,12 @@ eq  "rollback: config chmod failure restores config" "X=2" "$(cat config.sh)"
 eq  "rollback: config chmod failure adds no tag" fix6 "$(git describe --match 'fix[0-9]*')"
 rm -rf "$FB"
 has "rollback: unknown tag refused"  "no tag fix99" "$(inst --rollback fix99)"
+# a retry with both target files already staged is accepted and committed
+git show fix1:autopilot.sh > autopilot.sh; git show fix1:config.sh > config.sh; git add autopilot.sh config.sh
+out=$(inst --rollback fix1 msg)
+has "staged rollback retry: completes" "fix7 installed" "$out"
+eq  "staged rollback retry: target files live" "v1/X=1" "$(./autopilot.sh)/$(cat config.sh)"
+eq  "staged rollback retry: tagged" fix7 "$(git describe --match 'fix[0-9]*')"
 
 echo "$PASS passed, ${#FAILS[@]} failed  (install.sh)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done

@@ -62,6 +62,19 @@ if [[ $mode == rollback ]]; then
   dirty=$({ git diff --name-only HEAD -- . ':(exclude)autopilot.sh' ':(exclude)config.sh'
             git diff --cached --name-only -- . ':(exclude)autopilot.sh' ':(exclude)config.sh'; } | sort -u | tr '\n' ' ')
   [[ -z $dirty ]] || die "uncommitted changes in: $dirty(restore them before a rollback)"
+  # A retry may already have the target files staged; staged target content that is neither HEAD
+  # nor the rollback target is an operator edit the backup/commit must not discard.
+  staged_target_ok() {
+    local p=$1 head got want
+    head=$(git rev-parse -q --verify "HEAD:$p" 2>/dev/null) || head=
+    got=$(git rev-parse -q --verify ":$p" 2>/dev/null) || got=
+    want=$(git rev-parse -q --verify "$rollback:$p" 2>/dev/null) || want=
+    [[ -n $got && ( $got == "$head" || $got == "$want" ) ]]
+  }
+  for p in autopilot.sh config.sh; do
+    git diff --cached --quiet HEAD -- "$p" || staged_target_ok "$p" ||
+      die "$p has staged changes that aren't committed and don't match $rollback; commit or restore them first"
+  done
   if ! $script_same; then
     git diff --quiet HEAD -- autopilot.sh ||
       die "the live autopilot.sh has changes that aren't committed; commit or restore them first"
@@ -77,6 +90,7 @@ if [[ $mode == rollback ]]; then
 else
   cmp -s "$cand" autopilot.sh && die "the candidate is the same as the live autopilot.sh"
   git diff --quiet HEAD -- autopilot.sh || die "the live autopilot.sh has changes that aren't committed; commit or restore them first"
+  git diff --cached --quiet HEAD -- autopilot.sh || die "autopilot.sh has staged changes that aren't committed; commit or restore them first"
   git diff --quiet || die "unstaged changes in: $(git diff --name-only | tr '\n' ' ')(git add what belongs to this install, restore the rest)"
 fi
 untracked=$(git ls-files --others --exclude-standard | head -5 | tr '\n' ' ')
