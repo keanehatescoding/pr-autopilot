@@ -1096,6 +1096,7 @@ learn_state() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/h
   # the sandbox could have redirected a destination: a rebuild must not write through it
   mkdir -p "$st/hostdir"; echo HOSTDATA > "$st/hostdir/production.active.cred"
   rm -rf "$ld/kilo-uts"; ln -s "$st/hostdir" "$ld/kilo-uts"
+  rm -f "$STATE/egress-learn/seeded/kilo"   # a new learn run seeds again
   AGENT_LEARN=1 sandbox_for "$repo" kilo >/dev/null || { echo failed; rm -rf "$st"; return 0; }
   printf '%s %s %s %s %s\n' "$(jq -r .grant.key "$ld/kilo-uts/production.active.cred" 2>/dev/null)" \
     "$([[ -e $ld/session.json ]] && echo leaked || echo clean)" \
@@ -1480,6 +1481,8 @@ eq "sandbox placeholders: created for a bind and removed after the run" "yes|no|
 # fix79: the host egress daemons outlive a tick, so they must not inherit fd 9 (the tick lock).
 eq "egress daemons: tick lock fd is closed on both spawns" "2" \
   "$(grep -cE '(tinyproxy -c|socat UNIX-LISTEN:).*9>&-' "$SRC")"
+eq "egress daemons: model-refresh lock fd is closed on both spawns" "2" \
+  "$(grep -cE '(tinyproxy -c|socat UNIX-LISTEN:).*8>&- 9>&-' "$SRC")"
 # fix73: the ntfy access token must look like one, and is saved owner-only
 eq "ntfy token: a non-token is refused" "1" "$(printf 'nope' | ( NTFY_AUTH_FILE=$W/nt1/ntfy-auth; set_ntfy_token >/dev/null 2>&1; echo $? ))"
 eq "ntfy token: saved owner-only as a header" "600|Authorization: Bearer tk_abcdefghijklmnopqrstu" "$(printf 'tk_abcdefghijklmnopqrstu' | ( STATE=$W/nt2; mkdir -p $STATE; NTFY_AUTH_FILE=$STATE/ntfy-auth; set_ntfy_token >/dev/null 2>&1; echo "$(stat -c %a $NTFY_AUTH_FILE)|$(cat $NTFY_AUTH_FILE)" ))"
@@ -1785,6 +1788,47 @@ eq "cli: an interrupted reset is recovered before a new Mistral key is written" 
 has "kilo: credentials from a run are snapshotted too" 'kilo_secret_snapshot' "$(sed -n '/^free_step() {/,/^}/p' "$SRC")"
 has "learn: a learn run cannot write the real login markers" 'KILO_LOGIN_OK="$STATE/egress-learn/kilo-login-ok"' "$(sed -n '/^learn_hosts() {/,/^}/p' "$SRC")"
 has "PROTECTED_PATHS intact" 'PROTECTED_PATHS' "$(cat "$T/../config.sh")"
+
+# ---- PR 2 review fixes -------------------------------------------------------------------------
+r2_hist() ( W2=$(mktemp -d); AGENT_ROOT=$W2/a; STATE=$W2/s; mkdir -p "$AGENT_ROOT/kilo/data/kilo" "$STATE"
+  echo '{"key":"https://github.com/o/r","token":"/home/someone/project","refresh":"abcDEF0123456789+/tok="}' > "$AGENT_ROOT/kilo/data/kilo/auth.json"
+  kilo_secret_snapshot; cat "$STATE/kilo-secret-history"; rm -rf "$W2" )
+eq "r2: URLs and paths never enter the kilo secret history" "abcDEF0123456789+/tok=" "$(r2_hist)"
+r2_link() ( W2=$(mktemp -d); AGENT_ROOT=$W2/a; STATE=$W2/s; mkdir -p "$AGENT_ROOT/kilo/data/kilo" "$STATE"
+  echo '{"key":"outsideoutside0123456789"}' > "$W2/outside"; ln -s "$W2/outside" "$AGENT_ROOT/kilo/data/kilo/auth.json"
+  kilo_secret_snapshot; cat "$STATE/kilo-secret-history" 2>/dev/null; rm -rf "$W2" )
+eq "r2: a symlinked kilo auth.json is not read" "" "$(r2_link)"
+r2_limit() ( f=$(mktemp); echo '{"type":"error","error":{"status":429,"message":"Sign up for free"}}' > "$f"
+  printf '[%s][%s]' "$(free_limited "$f" kilo)" "$(free_limited "$f" opencode)"; rm -f "$f" )
+eq "r2: signed-out wording only skips the rate limit for kilo" "[][0]" "$(r2_limit)"
+r2_cfg() ( d=$(mktemp -d); CLAUDE_CFG_TMPFS=$d claude_cfg_base | grep -cx "$d"; CLAUDE_CFG_TMPFS=$d/missing claude_cfg_base; rm -rf "$d" )
+eq "r2: CLAUDE_CFG_TMPFS is the only candidate" "1" "$(r2_cfg)"
+r2_seed() ( d=$(mktemp -d); rm() { return 1; }; mkdir -p "$d/ld" "$d/lh"; learn_seed opencode "$d/rd" "$d/ld" "$d/rh" "$d/lh" && echo seeded || echo refused; command rm -rf "$d" )
+eq "r2: no seeding when the wipe fails" "refused" "$(r2_seed)"
+r2_clean() ( STATE=$(mktemp -d); mkdir -p "$STATE/egress-learn/state/kilo/data" "$STATE/egress-learn/kilo"
+  echo x > "$STATE/egress-learn/state/kilo/data/auth.json"; chmod 500 "$STATE/egress-learn/state/kilo/data"; : > "$STATE/egress-learn/kilo/tinyproxy.log"
+  learn_cleanup; printf '%s %s' "$([[ -e $STATE/egress-learn/state ]] && echo kept || echo gone)" "$([[ -f $STATE/egress-learn/kilo/tinyproxy.log ]] && echo log || echo nolog)"; rm -rf "$STATE" )
+eq "r2: learn cleanup drops login copies and keeps logs" "gone log" "$(r2_clean)"
+r2_alert() ( W2=$(mktemp -d); KILO_LOGIN_MARK=$W2/m; notify() { echo sent; }; AGENT_LEARN=1; kilo_note_signed_out; AGENT_LEARN=0; command rm -f "$W2/m"; kilo_note_signed_out; rm -rf "$W2" )
+eq "r2: a learn run does not use up the signed-out alert" "sent" "$(r2_alert)"
+r2_resume() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home; mkdir -p "$HOME" "$st/r"; git -C "$st/r" init -q
+  egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+  AGENT_LEARN=1 sandbox_for "$st/r" kilo >/dev/null || exit
+  echo session > "$st/egress-learn/state/kilo/data/session.json"
+  AGENT_LEARN=1 sandbox_for "$st/r" kilo >/dev/null || exit
+  cat "$st/egress-learn/state/kilo/data/session.json"; rm -rf "$st" )
+eq "r2: a learn follow-up keeps its session" "session" "$(r2_resume)"
+kilo_nudge_out() ( root=$(mktemp -d); STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; NOW=$EPOCHSECONDS
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; notify() { :; }; fail() { :; }
+  free_step() { local out=$3; cat >/dev/null
+    if [[ -z ${5:-} ]]; then printf '%s\n' '{"type":"tool","part":{"type":"tool","state":{"status":"completed"}}}' > "$out"; return 0
+    else : > "$KILO_LOGIN_MARK"; return 3; fi; }
+  free_result() { return 0; }; free_limited() { return 0; }
+  free_tools() { echo 1; }; free_session() { echo sid; }
+  echo p | run_free kilo:a "$root" '{}' fix-x >/dev/null 2>&1; rc=$?
+  printf '%s|%s|%s' "$rc" "$([[ -f $KILO_LOGIN_MARK ]] && echo marked || echo unmarked)" "$([[ -e $(cool_file kilo:a) ]] && echo cooled || echo nocool)"
+  rm -rf "$root" )
+eq "kilo: a sign-out confirmed by the follow-up turn returns 3, not a failed attempt" "3|marked|nocool" "$(kilo_nudge_out)"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done

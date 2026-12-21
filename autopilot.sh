@@ -149,8 +149,7 @@ known_secrets() { # one per line; never logged
     # the bot's own kilo account store (file backend): the .cred records hold its credentials,
     # and the history keeps values a refresh has since replaced. Only credential-named fields:
     # a handle or provider name in the blocklist would block unrelated posts forever.
-    [[ -d $AGENT_ROOT/kilo/data/kilo-uts ]] && find "$AGENT_ROOT/kilo/data/kilo-uts" -maxdepth 1 -type f -name '*.cred' -exec jq -r '.grant? | .key?, .refresh?' {} + 2>/dev/null
-    [[ -f $AGENT_ROOT/kilo/data/kilo/auth.json ]] && jq -r '.. | objects | (.access?, .refresh?, .token?, .key?) | select(type == "string")' "$AGENT_ROOT/kilo/data/kilo/auth.json" 2>/dev/null
+    kilo_secret_values
     [[ -f $STATE/kilo-secret-history ]] && cat "$STATE/kilo-secret-history"
     [[ -f $CLAUDE_TOKEN_FILE ]] && cat "$CLAUDE_TOKEN_FILE"; echo
     [[ -f $NTFY_TOPIC_FILE ]] && head -n 1 "$NTFY_TOPIC_FILE" 2>/dev/null; echo
@@ -184,14 +183,21 @@ for raw in open(sys.argv[1], errors="replace"):
     done
   } | awk 'length($0) >= 12 && !/[@ ]/'
 }
+# kilo_secret_values: the credential fields in the bot's kilo store. The agent can write there, so
+# symlinks are not followed, and URLs, paths and anything with spaces are dropped: kept in the
+# history, one of those would block every later post that mentions it.
+kilo_secret_values() {
+  local r="$AGENT_ROOT/kilo/data"
+  { plain_path "$r" kilo-uts && [[ -d $r/kilo-uts ]] && find "$r/kilo-uts" -maxdepth 1 -type f -name '*.cred' -exec jq -r '.grant? | .key?, .refresh?' {} + 2>/dev/null
+    plain_path "$r" kilo/auth.json && [[ -f $r/kilo/auth.json ]] && jq -r '.. | objects | (.access?, .refresh?, .token?, .key?) | select(type == "string")' "$r/kilo/auth.json" 2>/dev/null
+  } | awk 'NF && !/[@ ]/ && !/:\/\// && !/^[\/~]/'
+}
 # Kilo's account store is writable by the agent and Kilo refreshes its tokens: a value can appear
 # in generated output and then be replaced in the store before the publication guard scans it.
 # Keep every value the store has held (state/ is never bound into a sandbox).
 kilo_secret_snapshot() {
-  local d="$AGENT_ROOT/kilo/data/kilo-uts" f="$AGENT_ROOT/kilo/data/kilo/auth.json" out h="$STATE/kilo-secret-history"
-  out=$( { [[ -d $d ]] && find "$d" -maxdepth 1 -type f -name '*.cred' -exec jq -r '.grant? | .key?, .refresh?' {} + 2>/dev/null
-           [[ -f $f ]] && jq -r '.. | objects | (.access?, .refresh?, .token?, .key?) | select(type == "string")' "$f" 2>/dev/null; } |
-         awk 'NF && length($0) >= 16 && !/[@ ]/' | sort -u)
+  local out h="$STATE/kilo-secret-history"
+  out=$(kilo_secret_values | awk 'length($0) >= 16' | sort -u)
   [[ -n $out ]] || return 0
   ( umask 077; { cat "$h" 2>/dev/null; printf '%s\n' "$out"; } | awk 'NF && !seen[$0]++' > "$h.new" && mv "$h.new" "$h" )
 }
@@ -491,7 +497,7 @@ learn_seed() {
   local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel f
   # The sandbox has these dirs writable (and learn mode allows every host): wipe and recreate them
   # so a redirected destination can never make the seed overwrite a host file.
-  rm -rf -- "$ld" "$lh"
+  rm -rf -- "$ld" "$lh" || return 1
   mkdir -p -m700 "$ld" "$lh" || return 1
   # Seed only from paths that are fully real (plain_path): the production agent runs as the same
   # user and could leave a credential path as a symlink to a host file, which a follow-copy would
@@ -502,7 +508,7 @@ learn_seed() {
     kilo)     mkdir -p "$ld/kilo" "$ld/kilo-uts"
               plain_path "$rd" kilo/auth.json && [[ -f $rd/kilo/auth.json ]] && cp -p -- "$rd/kilo/auth.json" "$ld/kilo/auth.json"
               # the account store is the login: keyring + .cred records together
-              if plain_path "$rd" kilo-uts; then find "$rd/kilo-uts" -maxdepth 1 -type f -exec cp -p -- {} "$ld/kilo-uts/" \;; fi ;;
+              if plain_path "$rd" kilo-uts && [[ -d $rd/kilo-uts ]]; then find "$rd/kilo-uts" -maxdepth 1 -type f -exec cp -p -- {} "$ld/kilo-uts/" \;; fi ;;
     agy)      if plain_path "$rd" keyrings && [[ -d $rd/keyrings ]]; then
                 mkdir -p "$ld/keyrings" && find "$rd/keyrings" -maxdepth 1 -type f -exec cp -p -- {} "$ld/keyrings/" \;
               fi ;;
@@ -687,14 +693,14 @@ egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restar
     printf '%s\n' "Port $port" "Listen 127.0.0.1" "Allow 127.0.0.1" "Timeout 60" "MaxClients 20" "PidFile \"$dir/tinyproxy.pid\"" \
       "LogFile \"$dir/tinyproxy.log\"" "FilterDefaultDeny Yes" "Filter \"$dir/allow.txt\"" "FilterExtended Yes" \
       "ConnectPort 443" > "$dir/tinyproxy.conf"
-    tinyproxy -c "$dir/tinyproxy.conf" </dev/null 9>&- >>"$LOG" 2>&1
+    tinyproxy -c "$dir/tinyproxy.conf" </dev/null 8>&- 9>&- >>"$LOG" 2>&1
     for i in $(seq 40); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.05; done
   else rm -f "$dir/allow.new"; fi
   pid=$(cat "$dir/socat.pid" 2>/dev/null)
   if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null || [[ ! -S $dir/proxy.sock ]]; then
     [[ -n $pid ]] && kill "$pid" 2>/dev/null
     rm -f "$dir/proxy.sock"
-    socat UNIX-LISTEN:"$dir/proxy.sock",fork,unlink-early,mode=600 TCP:127.0.0.1:$port </dev/null 9>&- >>"$LOG" 2>&1 &
+    socat UNIX-LISTEN:"$dir/proxy.sock",fork,unlink-early,mode=600 TCP:127.0.0.1:$port </dev/null 8>&- 9>&- >>"$LOG" 2>&1 &
     echo $! > "$dir/socat.pid"
     for i in $(seq 40); do [[ -S $dir/proxy.sock ]] && break; sleep 0.05; done
   fi
@@ -744,10 +750,14 @@ CLAUDE_CFG_TEMPLATE="${CLAUDE_CFG_TEMPLATE:-$HERE/templates/claude-config}"
 CLAUDE_CFG= CLAUDE_CFG_RUNS=()
 claude_cfg_base() { # print the tmpfs to put per-run configs on (the one with the most room)
   local b free best= max=-1
-  for b in ${CLAUDE_CFG_TMPFS:+"$CLAUDE_CFG_TMPFS"} "${XDG_RUNTIME_DIR:-}" /dev/shm "${TMPDIR:-}" /tmp; do
+  # an explicit override is used as is, even on disk (the tests do that)
+  if [[ -n ${CLAUDE_CFG_TMPFS:-} ]]; then
+    [[ -d $CLAUDE_CFG_TMPFS && -w $CLAUDE_CFG_TMPFS ]] || return 1
+    printf '%s\n' "$CLAUDE_CFG_TMPFS"; return 0
+  fi
+  for b in "${XDG_RUNTIME_DIR:-}" /dev/shm "${TMPDIR:-}" /tmp; do
     [[ -n $b && -d $b && -w $b ]] || continue
-    # an explicit override is used even on disk (the tests do that); otherwise only a real tmpfs
-    [[ -n ${CLAUDE_CFG_TMPFS:-} ]] || [[ $(stat -f -c %T "$b" 2>/dev/null) == tmpfs ]] || continue
+    [[ $(stat -f -c %T "$b" 2>/dev/null) == tmpfs ]] || continue
     free=$(df -Pk "$b" 2>/dev/null | awk 'NR==2{print $4}')
     (( ${free:-0} > max )) && { max=$free; best=$b; }
   done
@@ -792,7 +802,12 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
       # writable production state: a scratch home/cache/data with only the login material copied.
       home="$STATE/egress-learn/state/$ag/home"; cache="$STATE/egress-learn/state/$ag/cache"; data="$STATE/egress-learn/state/$ag/data"
       cfg=$AGENT_CFG
-      learn_seed "$ag" "$ADATA" "$data" "$AHOME" "$home" || return 1
+      # once per learn run: the follow-up turn resumes a session kept in this data dir. The marker
+      # is outside every sandbox, and nothing is copied in again once it exists.
+      if [[ ! -e $STATE/egress-learn/seeded/$ag ]]; then
+        learn_seed "$ag" "$ADATA" "$data" "$AHOME" "$home" || return 1
+        mkdir -p "$STATE/egress-learn/seeded" && : > "$STATE/egress-learn/seeded/$ag" || return 1
+      fi
     else
       home=$AHOME; cache=$ACACHE; cfg=$AGENT_CFG; data=$ADATA
     fi
@@ -922,9 +937,9 @@ free_tools() {
 # agy_denied <out.jsonl>: what agy's latest call denied, as "command", "write_file" or both (comma list)
 agy_denied() { jq -rs '[.[] | select(.event == "result")] | last | .result.denied_actions // [] | map(.action) | unique | join(",")' "$1" 2>/dev/null; }
 free_session() { jq -r '.sessionID // .sessionId // .result.conversation_id // .conversation_id // empty' "$1" 2>/dev/null | tail -1; }
-# free_limited <out.jsonl>: seconds to wait if the provider rate-limited the run (HTTP 429), else nothing
+# free_limited <out.jsonl> [agent]: seconds to wait if the provider rate-limited the run (HTTP 429), else nothing
 free_limited() {
-  free_signed_out "$1" && return 0   # a signed-out reply is not a provider rate limit
+  [[ ${2:-kilo} == kilo ]] && free_signed_out "$1" && return 0   # a signed-out reply is not a provider rate limit
   # opencode: {status:429, type:"provider.free-limit"}; kilo: {name:"APIError", data:{statusCode:429}}
   # (2026-11-09 lfm-3 "temporarily rate-limited upstream" was missed: follow-up asked, trial scored as a fail)
   local s; s=$(jq -rs '[.[] | select(.type=="error") | .error | select(.status == 429 or .data.statusCode? == 429
@@ -975,7 +990,7 @@ kilo_login_probe() { # inside a kilo sandbox: 0 signed in, 1 signed out, 2 could
   (( n > 0 ))
 }
 kilo_note_signed_out() { # notify once, then bench the lane until a probe passes
-  [[ -f $KILO_LOGIN_MARK ]] || notify normal "pr-autopilot: kilo signed out" \
+  [[ $AGENT_LEARN == 1 || -f $KILO_LOGIN_MARK ]] || notify normal "pr-autopilot: kilo signed out" \
     "The sandboxed kilo has no credential, so its lane is benched. Log in, then run ./autopilot.sh selftest." "kilo-signed-out"
   write_atomic "$KILO_LOGIN_MARK" "$(date -Is)"
 }
@@ -1070,7 +1085,7 @@ run_free() {
   local n=0 sid left denied kind
   # The latest call's result lists what it denied; stderr only says so when the reply was empty
   # (2026-11-09 18:41: a trial's denied edits went unnoticed because the model still wrote prose).
-  while [[ $agent == agy ]] && (( n < AGY_RESUMES )) && [[ -z $(free_result "$out" "$schema") && -z $(free_limited "$out") ]] &&
+  while [[ $agent == agy ]] && (( n < AGY_RESUMES )) && [[ -z $(free_result "$out" "$schema") && -z $(free_limited "$out" "$agent") ]] &&
         kind=$(agy_denied "$out") &&
         [[ -n $kind ]]; do
     sid=$(free_session "$out"); left=$(( started + $(dur_secs "$FREE_TIMEOUT") - $(date +%s) ))
@@ -1099,7 +1114,7 @@ run_free() {
   log "  $agent finished: exit=$rc tools=$tools result=$([[ -n $res ]] && echo ok || echo none)"
   # quota / rate limit (HTTP 429): the provider's fault, not the task's
   local limited wait=$(( FREE_COOLDOWN_MIN * 60 ))
-  limited=$(free_limited "$out")
+  limited=$(free_limited "$out" "$agent")
   # The "Sign up for free" 429 is a signed-out reply, not a provider limit: don't bench it for an
   # hour like one. Bench the lane instead, until a probe sees a credential.
   if [[ -z $res && $agent == kilo ]] && free_signed_out "$out"; then
@@ -1137,7 +1152,10 @@ run_free() {
     if (( rc == SLEPT_RC )); then
       log "  $agent stopped: the machine was suspended mid-run; the task is retried later"; return 3
     fi
-    res=$(free_result "$out" "$schema"); limited=$(free_limited "$out")
+    if [[ $agent == kilo ]] && { (( rc == 3 )) && [[ -f $KILO_LOGIN_MARK ]] || free_signed_out "$out"; }; then
+      kilo_note_signed_out; log "  kilo is signed out; its lane is benched until a probe passes"; return 3
+    fi
+    res=$(free_result "$out" "$schema"); limited=$(free_limited "$out" "$agent")
     log "  $agent follow-up: exit=$rc result=$([[ -n $res ]] && echo ok || echo none)"
   fi
   [[ -n $limited ]] && (( limited > wait )) && wait=$limited
@@ -2953,6 +2971,12 @@ learn_proxy_stop() { # stop every daemon of the learning proxies (their own dirs
     done
   done
 }
+learn_cleanup() { # stop the proxies and delete the login copies; the proxy logs stay
+  local d="$STATE/egress-learn/state"
+  learn_proxy_stop
+  [[ -d $d ]] && chmod -R u+w -- "$d" 2>/dev/null
+  rm -rf -- "$d" "$STATE/egress-learn/seeded" || log "  learn-hosts: couldn't delete $d; it holds login copies, remove it by hand"
+}
 learn_decl() { # <agent>: the config.sh declaration, shell-quoted, or a comment when it wasn't exercised
   local a=$1 lines
   lines=$(learned_hosts "$a")
@@ -2967,22 +2991,24 @@ learn_decl() { # <agent>: the config.sh declaration, shell-quoted, or a comment 
   fi
 }
 learn_hosts() { # run the selftest behind logging proxies, then print each agent's allowlist
-  local a
+  local a rc=0
   # an interrupt must not leave an allow-everything proxy listening, and must actually stop the run
-  trap learn_proxy_stop EXIT
+  trap learn_cleanup EXIT
   trap 'exit 130' INT TERM
-  rm -rf "$STATE/egress-learn"
+  learn_cleanup   # an earlier run's copies, even ones it left unwritable
+  rm -rf -- "$STATE/egress-learn" || { echo "couldn't clear $STATE/egress-learn; remove it by hand"; return 1; }
   AGENT_LEARN=1   # diagnostic routing is chosen here, and nowhere else
   local old_mark=${KILO_LOGIN_MARK:-} old_ok=${KILO_LOGIN_OK:-}
   KILO_LOGIN_MARK="$STATE/egress-learn/kilo-signed-out" KILO_LOGIN_OK="$STATE/egress-learn/kilo-login-ok"   # a learn run never speaks for the real lane
-  selftest
+  selftest || rc=1
   [[ -s $CLAUDE_TOKEN_FILE ]] && probe_usage >/dev/null
   for a in opencode kilo agy vibe claude; do learn_decl "$a"; done
-  learn_proxy_stop
+  (( rc )) && echo "# WARNING: the selftest failed, so these lists may be incomplete"
+  learn_cleanup
   KILO_LOGIN_MARK=$old_mark; KILO_LOGIN_OK=$old_ok
   AGENT_LEARN=0
   trap - EXIT INT TERM
-  return 0
+  return $rc
 }
 
 # ---- Free model trials: rank the free models by a fixed small task and their live record ----
