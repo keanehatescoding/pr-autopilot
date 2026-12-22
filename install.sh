@@ -38,6 +38,12 @@ if [[ $mode == rollback ]]; then
   git rev-parse -q --verify "refs/tags/$rollback" >/dev/null || die "no tag $rollback"
   [[ $(systemctl --user show -p ActiveState --value pr-autopilot.timer 2>/dev/null || echo unknown) == active ]] &&
     die "stop pr-autopilot.timer before a rollback: it restores config.sh too"
+  # Hold the tick lock from here to exit: a tick still running (or started by hand) could save work
+  # to state/unpushed after it was checked.
+  mkdir -p state
+  exec 9>state/lock
+  flock -n 9 || die "a tick or another sandbox run holds state/lock (a tick is running); try again after it"
+  idle || exit 1
   if [[ -n $(find state/unpushed -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]]; then
     die "saved work is waiting in state/unpushed; let the bot replay it (or move it aside) before rolling back: an older executable cannot read the newer kilo secret history"
   fi
@@ -45,6 +51,12 @@ if [[ $mode == rollback ]]; then
   git show "$rollback:autopilot.sh" > "$cand"
   git show "$rollback:config.sh" > config.sh.new || die "no config.sh in $rollback"
   bash -n config.sh.new || die "syntax error in $rollback:config.sh"
+  # cmp and git diff follow or miss things git add would commit: a symlink or a flipped executable bit
+  for p in autopilot.sh config.sh; do
+    [[ -f $p && ! -L $p ]] || die "$p is not a regular file; restore it before a rollback"
+    was=$(git ls-tree HEAD -- "$p"); x=100644; [[ -x $p ]] && x=100755
+    [[ ${was%% *} == "$x" ]] || die "$p has a mode change that isn't committed; restore it before a rollback"
+  done
   script_same=false config_same=false
   cmp -s "$cand" autopilot.sh && script_same=true
   cmp -s config.sh.new config.sh && config_same=true
@@ -64,12 +76,14 @@ if [[ $mode == rollback ]]; then
   [[ -z $dirty ]] || die "uncommitted changes in: $dirty(restore them before a rollback)"
   # A retry may already have the target files staged; staged target content that is neither HEAD
   # nor the rollback target is an operator edit the backup/commit must not discard.
+  # "mode blob" of the index entry and of a commit's entry
+  index_entry() { git ls-files -s -- "$1" | awk '{print $1, $2}'; }
+  tree_entry() { git ls-tree "$1" -- "$2" | awk '{print $1, $3}'; }
   staged_target_ok() {
     local p=$1 head got want
-    head=$(git rev-parse -q --verify "HEAD:$p" 2>/dev/null) || head=
-    got=$(git rev-parse -q --verify ":$p" 2>/dev/null) || got=
-    want=$(git rev-parse -q --verify "$rollback:$p" 2>/dev/null) || want=
-    [[ -n $got && ( $got == "$head" || $got == "$want" ) ]]
+    head=$(tree_entry HEAD "$p"); got=$(index_entry "$p"); want=$(tree_entry "$rollback" "$p")
+    # HEAD's mode with the target's content is what an interrupted rollback stages (modes are kept)
+    [[ -n $got && ( $got == "$head" || $got == "$want" || $got == "${head%% *} ${want#* }" ) ]]
   }
   for p in autopilot.sh config.sh; do
     git diff --cached --quiet HEAD -- "$p" || staged_target_ok "$p" ||
@@ -143,7 +157,7 @@ if git diff --cached --quiet; then
   echo "install: already at $rollback; nothing to commit"
   exit
 fi
-git commit -q -F "$msg" || { restore; git reset -q HEAD -- autopilot.sh ${config_bak:+config.sh}; die "commit failed; put $bak back"; }
+git commit -q -F "$msg" 9>&- || { restore; git reset -q HEAD -- autopilot.sh ${config_bak:+config.sh}; die "commit failed; put $bak back"; }
 if ! git tag -a "$tag" -m "$tag: installed $(date '+%F %T')$([[ $mode == rollback ]] && echo ", a rollback to $rollback"); previous version in $bak"; then
   echo "install: commit $(git rev-parse --short HEAD) succeeded, but creating tag $tag failed; autopilot.sh and config.sh from this commit are installed together." >&2
   echo "install: keep them together (do not restore only the old config) or run: $0 --rollback fix$((next - 1))" >&2

@@ -109,6 +109,26 @@ out=$(inst --rollback fix1)
 has "rollback: queued saved work refused" "saved work is waiting in state/unpushed" "$out"
 eq  "rollback: queued saved work not installed" fix5 "$(git describe --match 'fix[0-9]*')"
 rm -rf state/unpushed
+exec 8>state/lock; flock -n 8
+out=$(inst --rollback fix1 msg)
+has "rollback: held tick lock refused" "holds state/lock" "$out"
+eq  "rollback: held tick lock not installed" fix5 "$(git describe --match 'fix[0-9]*')"
+exec 8>&-
+# a symlink with the target's content, or a mode change, must not pass as already restored
+git show fix2:config.sh > c/linked-config; mv config.sh c/real-config; ln -s c/linked-config config.sh
+out=$(inst --rollback fix2 msg)
+has "rollback: symlinked config refused" "config.sh is not a regular file" "$out"
+eq  "rollback: symlinked config, script untouched" v1 "$(./autopilot.sh)"
+rm config.sh; mv c/real-config config.sh
+git update-index --chmod=-x autopilot.sh
+out=$(inst --rollback fix2 msg)
+has "rollback: staged mode change refused" "autopilot.sh has staged changes" "$out"
+eq  "rollback: staged mode change kept" 100644 "$(git ls-files -s autopilot.sh | cut -d' ' -f1)"
+git update-index --chmod=+x autopilot.sh
+chmod -x autopilot.sh
+has "rollback: unstaged mode change refused" "mode change" "$(inst --rollback fix2 msg)"
+chmod +x autopilot.sh
+eq  "rollback: refusals add no tag" fix5 "$(git describe --match 'fix[0-9]*')"
 # a staged-only custom autopilot.sh (worktree restored to HEAD) is protected on a normal install
 ver v2 > c/fix6.sh
 echo '# staged custom' >> autopilot.sh; git add autopilot.sh; git restore --source=HEAD --worktree autopilot.sh

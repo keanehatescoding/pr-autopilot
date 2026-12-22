@@ -1131,9 +1131,25 @@ mf() ( st=$(mktemp -d); STATE=$st
   eval "$(sed -n '/^model_refresh() {/,/^}/p' "$SRC")"
   model_refresh echo ran
   exec 9>"$st/lock"; flock -n 9
-  model_refresh echo ran-again
+  cached() { echo "cached=${MODELS_CACHED_ONLY:-0}"; }
+  model_refresh cached
   rm -rf "$st" )
-eq "cli: the model refresh runs unlocked and keeps the cached list while a tick holds the lock" "ran" "$(mf)"
+eq "cli: a tick holding the lock leaves the refresh on the cached list" "$(printf 'ran\ncached=1')" "$(mf)"
+# cached-only never lists models (that can start an agy sandbox), even with a stale cache
+mc() ( st=$(mktemp -d); STATE=$st; FREE_SKIP=(); echo kilo:x:free > "$st/models.txt"; touch -d '3 days ago' "$st/models.txt"
+  agy_models() { echo listed >> "$st/listed"; }; timeout() { echo listed >> "$st/listed"; }
+  eval "$(sed -n '/^list_free_models() {/,/^}/p' "$SRC")"
+  MODELS_CACHED_ONLY=1; list_free_models; [[ -e $st/listed ]] && echo listed
+  rm -rf "$st" )
+eq "cli: a cached-only listing starts no discovery" "kilo:x:free" "$(mc)"
+# the selftest's kilo login column comes from this run's probe only, never an earlier marker
+sl() ( st=$(mktemp -d); STATE=$st; LOGS=$st; FREE_AGENTS=(kilo:x); KILO_LOGIN_OK=$st/ok; KILO_LOGIN_MARK=$st/mark
+  date > "$KILO_LOGIN_OK"; date > "$KILO_LOGIN_MARK"
+  run_free() { : > "$LOGS/kilo-1-selftest.jsonl"; [[ -z $1$probe ]] || { [[ -n $probe ]] && echo "$probe" > "$KILO_PROBE_RUN"; }; }
+  leak_check() { :; }
+  for probe in "" ok signed-out; do selftest | sed 's/.*login=//'; done
+  rm -rf "$st" )
+eq "selftest: login reflects only this run's probe" "$(printf 'unknown\nok\nsigned-out')" "$(sl 2>/dev/null)"
 # a learned pattern must keep its regex escapes when pasted, and an agent that wasn't exercised
 # must not get an empty list (config_errors rejects it, and every tick then does no work)
 learn_decl_out() ( st=$(mktemp -d); STATE=$st
