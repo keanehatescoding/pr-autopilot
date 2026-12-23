@@ -1022,6 +1022,17 @@ if declare -F sandbox_for >/dev/null; then
     rm -rf "$repo" )
   eq "cfg: every run gets a fresh copy, the old one is wiped, the template is never written" \
      "fresh gone hidden hidden seeded unchanged 1 0" "$(cfg_runs)"
+  # an aged template's old mtime must not make the sweep delete the copy just created
+  cfg_aged() ( st=$(mktemp -d); CLAUDE_CFG_TMPFS=$st/shm; mkdir -p "$CLAUDE_CFG_TMPFS"
+    CLAUDE_CFG_TEMPLATE=$st/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+    touch -d '2 days ago' "$CLAUDE_CFG_TEMPLATE"
+    old=$CLAUDE_CFG_TMPFS/pr-autopilot-claude-$UID.1.old; mkdir -p "$old"; touch -d '2 days ago' "$old"
+    p=$(claude_cfg_copy) || { echo failed; rm -rf "$st"; return 0; }
+    sweep_claude_cfg "$CLAUDE_CFG_TMPFS"   # a later sweep must also keep the fresh copy
+    printf '%s %s %s\n' "$([[ -f $p/.claude.json ]] && echo kept || echo gone)" \
+      "$([[ -e $old ]] && echo old || echo swept)" "$(basename "$p" | grep -c "^pr-autopilot-claude-$UID\.")"
+    rm -rf "$st" )
+  eq "cfg: an aged template keeps its fresh copy and older leftovers are swept" "kept swept 1" "$(cfg_aged)"
   # headroom: a long run writes transcripts and logs there; a few hundred MB must fit
   cfg_headroom() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
     HOME=$repo/home; mkdir -p "$HOME"; egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
@@ -1056,7 +1067,12 @@ if declare -F sandbox_for >/dev/null; then
   eq "cfg: the usage probe runs on a per-run copy and removes it" "0.1 0 seed" "$(probe_cfg)"
   # the template is the only thing that must be right for a headless start
   has "cfg: the template keeps the headless startup flags" 'hasCompletedOnboarding' "$(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
-  has "cfg: the template keeps the trust flag"             'hasTrustDialogAccepted' "$(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+  has "cfg: the template keeps the permissions flag"       'bypassPermissionsModeAccepted' "$(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+  eq  "cfg: the template has no legacy global trust flag" "0" "$(grep -c 'hasTrustDialogAccepted' "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+  eq  "cfg: the copied config grants no per-project trust" "yes" \
+      "$(jq -e '((.projects // {}) | [to_entries[] | select(.value.hasTrustDialogAccepted == true)] | length) == 0' "$W/templates/claude-config/.claude.json" >/dev/null 2>&1 && echo yes || echo no)"
+  has "README: untrusted checkout ignores repo allow rules" 'permissions.allow' "$(cat "$T/../README.md")"
+  has "README: project hooks stay sandboxed" 'Project hooks' "$(cat "$T/../README.md")"
   # no code path reads or binds the old shared config dir any more
   eq  "cfg: nothing refers to the old shared claude-config" "0" "$(grep -c 'STATE/claude-config' "$SRC")"
 else FAILS+=("itemB: sandbox_for missing"); fi
@@ -1375,17 +1391,13 @@ late() ( st=$(mktemp -d); cp "$SRC" "$st/autopilot.sh"; cp "$W/config.sh" "$st/c
   : > "$st/PAUSE"; bash "$st/autopilot.sh" learn-hosts 2>&1 | grep -c 'PAUSE file present'
   rm -rf "$st" )
 eq "cli: a swapped pair is refused, and PAUSE stops learn-hosts" $'1\n1\n1\n1' "$(late)"
-# an old template must not make the new copy look stale to the sweep
-agedcfg() ( st=$(mktemp -d); CLAUDE_CFG_TMPFS=; XDG_RUNTIME_DIR=$st; CLAUDE_CFG_TEMPLATE=$st/t; mkdir -p "$st/t"
-  echo '{}' > "$st/t/.claude.json"; touch -d '3 days ago' "$st/t"; unset CLAUDE_CFG_KEEP_MIN
-  a=$(claude_cfg_copy); b=$(claude_cfg_copy); [[ -d $a && -d $b ]] && echo kept || echo swept; rm -rf "$st" )
-eq "claude config: a copy of an old template survives this and the next sweep" "kept" "$(agedcfg)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
-  # stuck protected unicode secret pushfail rewound parked-late killed recover recover-replied base-merge base-merge-bad
+  # stuck protected unicode secret pushfail rewound reparked interrupted recover recover-replied
+  # base-merge base-merge-bad
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1440,12 +1452,15 @@ if declare -F replay_fix >/dev/null; then
       *)           jq -n '{state:"OPEN",labels:[{name:"autopilot"}]}' ;;
     esac > "$root/pr.json"
     : > "$root/actions"; rm -f "$root/replied"; [[ $mode == recover-replied ]] && touch "$root/replied"
-    prep_worktree() { WT_DIR=$root/wt; REMOTE=origin; }
+    prep_worktree() { WT_DIR=$root/wt; REMOTE=origin; git -C "$root/wt" fetch -q origin 2>/dev/null; }
     add_label() { echo "label $3" >> "$root/actions"; }
     fail() { :; }; log() { :; }; notify() { echo "notify ${4%% *}" >> "$root/actions"; }
-    gh() { local a tid=""; for a in "$@"; do [[ $a == id=* ]] && tid=${a#id=}; done
+    gh() { local a tid="" c; for a in "$@"; do [[ $a == id=* ]] && tid=${a#id=}; done
       case "$*" in
-        *"pr view"*) cat "$root/pr.json" ;;
+        *"pr view"*) if [[ $mode == reparked ]]; then
+            c=$(cat "$root/views" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "$root/views"
+            if (( c >= 2 )); then jq -n '{state:"OPEN",labels:[{name:"autopilot"},{name:"autopilot-needs-human"}]}'; else cat "$root/pr.json"; fi
+          else cat "$root/pr.json"; fi ;;
         *resolveReviewThread*) echo "resolve $tid" >> "$root/actions"; echo '{}' ;;
         *addPullRequestReviewThreadReply*) echo "reply $tid" >> "$root/actions"; echo '{}' ;;
         *"comments(last:100)"*) if [[ -f $root/replied ]]; then
@@ -1455,15 +1470,27 @@ if declare -F replay_fix >/dev/null; then
       esac; }
     # the branch changes after it was checked, just before the push
     [[ $mode == rewound ]] && sign_new() { git --git-dir "$remote" update-ref -d refs/heads/side; return 1; }
-    # parked while the patch was being applied
-    [[ $mode == parked-late ]] && protected_touched() {
-      jq -n '{state:"OPEN",labels:[{name:"autopilot"},{name:"autopilot-needs-human"}]}' > "$root/pr.json"; }
     before=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
-    if [[ $mode == killed ]]; then   # dies right after the push; the replayed commit has a new id
-      prep_worktree() { WT_DIR=$root/wt; REMOTE=origin   # like the real one: fetch, then start from the branch tip
-        git -C "$WT_DIR" fetch -q origin && git -C "$WT_DIR" checkout -q --detach origin/side; }
-      export GIT_COMMITTER_DATE="@2000000000 +0000"
-      ( finish_fix() { exit 0; }; replay_unpushed >/dev/null 2>&1 )
+    if [[ $mode == interrupted ]]; then
+      # simulate a tick killed after pushing the replayed commit, before finish_fix ran; signing
+      # rewrites the replayed commit (new id) before the push, so the sidecar must track that id
+      saved_finish=$(declare -f finish_fix); finish_fix() { exit 99; }
+      sign_new() { GIT_COMMITTER_DATE="@1900000000 +0000" git -C "$WT_DIR" -c commit.gpgsign=false commit --amend -q --no-edit; return 1; }
+      ( export GIT_COMMITTER_DATE="@2000000000 +0000"; replay_unpushed >/dev/null 2>&1 )
+      eval "$saved_finish"
+      after1=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
+      sc=$(jq -r .commit "$STATE/unpushed/x.json" 2>/dev/null)
+      mid="waiting=$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l) match=$([[ -n $sc && $sc == "$after1" ]] && echo yes || echo no) tried=$([[ -e $STATE/unpushed/x.tried ]] && echo yes || echo no)"
+      replay_unpushed >/dev/null 2>&1
+      after=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
+      printf 'mid[%s] waiting=%s done=%s stale=%s pushed=%s tipchanged=%s actions=%s\n' "$mid" \
+        "$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l)" \
+        "$(ls "$STATE/unpushed/done"/*.json 2>/dev/null | wc -l)" \
+        "$(ls "$STATE/unpushed/stale"/*.json 2>/dev/null | wc -l)" \
+        "$([[ -n $after && $before != "$after" ]] && echo yes || echo no)" \
+        "$([[ $after1 == "$after" ]] && echo no || echo yes)" \
+        "$(tr '\n' ' ' < "$root/actions")"
+      rm -rf "$root"; return 0
     fi
     replay_unpushed >/dev/null 2>&1
     after=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
@@ -1478,10 +1505,10 @@ if declare -F replay_fix >/dev/null; then
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr ok)"
   eq "fix replay: a branch changed after the check is not written, and the work is kept" \
      "waiting=1 patches=1 done=0 stale=0 blocked=0 tried=yes pushed=no grades=0 actions=" "$(fr rewound)"
-  eq "fix replay: a PR parked while the patch applied is not written to" \
-     "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr parked-late)"
-  eq "fix replay: a run killed right after its push is finished, not shelved" \
-     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr killed)"
+  eq "fix replay: a PR parked between lookup and push is shelved, not pushed" \
+     "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr reparked)"
+  eq "fix replay: a crash after pushing the replayed commit is recovered, not shelved" \
+     "mid[waiting=1 match=yes tried=no] waiting=0 done=1 stale=0 pushed=yes tipchanged=no actions=reply t1 resolve t1 resolve t2 " "$(fr interrupted)"
   eq "fix replay: a moved branch is shelved with a notification" \
      "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr moved)"
   for m in closed merged needs-human stuck; do
@@ -1927,6 +1954,60 @@ ks_store() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT
     "$(grep -cxF "$k2" "$STATE/kilo-secret-history")$(grep -cxF "$r2" "$STATE/kilo-secret-history")" \
     "$(grep -c keanehatescoding "$STATE/kilo-secret-history")" "$(kilo_secret_values | wc -l)"; rm -rf "$st" )
 eq "secrets: only the active verified credential enters the history and live matcher" "calls=1 kept=2 ok=11 extra=00 poison=0 live=2" "$(ks_store)"
+# real kilo_verify_grant (not stubbed): exit 0 with empty or model-list output is not proof;
+# only a validated authenticated account profile confirms the grant
+kv_real() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE" "$st/bin"
+  local k r; k=$(kilo_tkey 1); r=$(kilo_tref 1)
+  printf '{"phase":"ok"}' > "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite"
+  jq -n --arg k "$k" --arg r "$r" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  cat > "$st/bin/kilo" <<'SH'
+#!/bin/sh
+mode=$(cat "${0%/*}/mode" 2>/dev/null)
+if [ "$1" = profile ]; then
+  case $mode in
+    ok)       printf '{"name":"Tester","email":"t@example.com","team":"Personal"}\n' ;;
+    empty)    ;;
+    models)   printf 'kilo/~anthropic/claude-fable-latest\n' ;;
+    bad)      printf '{"name":"","email":"not-an-email"}\n' ;;
+    rejected) echo 'Invalid Kilo account credential record' >&2; exit 1 ;;
+  esac
+  exit 0
+fi
+exit 1
+SH
+  chmod +x "$st/bin/kilo"; PATH=$st/bin:$PATH
+  run() { printf '%s\n' "$1" > "$st/bin/mode"; local rc=0; kilo_verify_grant "$AGENT_ROOT/kilo/data/kilo-uts/a.cred" || rc=$?; printf '%s=%s ' "$1" "$rc"; }
+  run ok; run empty; run models; run bad; run rejected
+  rm -rf "$st" )
+eq "secrets: grant verification requires the authenticated profile, not exit status or model text" \
+   "ok=0 empty=1 models=1 bad=1 rejected=1 " "$(kv_real)"
+# the snapshot uses that real verification: a rejected credential written by the sandbox stays out
+kvs_real() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE" "$st/bin"
+  local k r; k=$(kilo_tkey 1); r=$(kilo_tref 1)
+  printf '{"phase":"ok"}' > "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite"
+  jq -n --arg k "$k" --arg r "$r" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  cat > "$st/bin/kilo" <<'SH'
+#!/bin/sh
+mode=$(cat "${0%/*}/mode" 2>/dev/null)
+if [ "$1" = profile ]; then
+  case $mode in
+    ok)    printf '{"name":"Tester","email":"t@example.com","team":"Personal"}\n' ;;
+    models) printf 'kilo/~anthropic/claude-fable-latest\n' ;;
+    *)     ;;
+  esac
+  exit 0
+fi
+exit 1
+SH
+  chmod +x "$st/bin/kilo"; PATH=$st/bin:$PATH
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  printf 'models\n' > "$st/bin/mode"; kilo_secret_snapshot
+  bad=$([[ -f $STATE/kilo-secret-history ]] && wc -l < "$STATE/kilo-secret-history" || echo 0)
+  printf 'ok\n' > "$st/bin/mode"; kilo_secret_snapshot
+  printf 'rejected=%s accepted=%s ok=%s%s\n' "$bad" "$(wc -l < "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$k" "$STATE/kilo-secret-history")" "$(grep -cxF "$r" "$STATE/kilo-secret-history")"
+  rm -rf "$st" )
+eq "secrets: a rejected active credential never enters the history; a confirmed one does" "rejected=0 accepted=2 ok=11" "$(kvs_real)"
 # a reset can move vibe's key out of its live home while a saved reply still depends on it
 ks_vibe() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
   mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep.stale-1/.vibe" "$AGENT_ROOT/vibe/home/.vibe"

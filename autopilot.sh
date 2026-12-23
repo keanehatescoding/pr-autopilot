@@ -299,8 +299,10 @@ except Exception:
   printf '%s\n' "$f"
 }
 # kilo_verify_grant <cred file>: ask Kilo's service, in a throwaway state copy holding only this
-# grant and its keyring, whether it accepts the credential. Real refreshed grants pass; sandbox
-# inventions do not.
+# grant and its keyring, whether it accepts the credential. Real refreshed grants return the
+# authenticated account profile; rejected credentials and sandbox inventions do not. Requiring
+# the profile's identity fields (not just exit 0 or model-list text) keeps a rejected value from
+# entering the permanent secret history.
 kilo_verify_grant() {
   local src=$1 r="$AGENT_ROOT/kilo/data" t bin rc
   [[ -f $src && ! -L $src ]] || return 1
@@ -318,8 +320,11 @@ kilo_verify_grant() {
       XDG_DATA_HOME="$t/data" XDG_CONFIG_HOME="$t/config" XDG_CACHE_HOME="$t/cache" \
       XDG_STATE_HOME="$t/home/.local/state" KILO_ACCOUNT_BACKEND=file \
       DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 NO_UPDATE_NOTIFIER=1 TERM=dumb \
-      timeout "${KILO_VERIFY_TIMEOUT:-45}" "$bin" models > "$t/out" 2>/dev/null ) &&
-     command grep -q '[^[:space:]]' "$t/out"; then rc=0; else rc=1; fi
+      timeout "${KILO_VERIFY_TIMEOUT:-45}" "$bin" profile --json > "$t/out" 2>/dev/null ) &&
+     jq -e 'type == "object"
+            and (.name | type == "string" and length > 0)
+            and (.email | type == "string" and test("^[^@[:space:]]+@[^@[:space:]]+$"))' \
+       "$t/out" >/dev/null 2>&1; then rc=0; else rc=1; fi
   rm -rf -- "$t"
   (( rc == 0 ))
 }
@@ -1030,12 +1035,16 @@ claude_cfg_copy() { # make one fresh writable copy of the template and print its
   local b d
   [[ -d $CLAUDE_CFG_TEMPLATE ]] || return 1
   b=$(claude_cfg_base) || return 1
+  # Sweep before allocating: cp -a may give the new directory the template's old mtime, so a
+  # sweep after the copy could delete the copy just made once the template is a day old.
   sweep_claude_cfg "$b"
   # Include this shell's PID: $$ stays the same inside command substitutions, so the parent's
   # EXIT cleanup can find a copy whose registering subshell was killed before its own cleanup.
   d=$(mktemp -d "$b/pr-autopilot-claude-$UID.$$.XXXXXX") || return 1
   if ! cp -a "$CLAUDE_CFG_TEMPLATE/." "$d/"; then rm -rf -- "$d"; return 1; fi
-  touch -- "$d"   # cp -a gave it the template's mtime; another run's sweep goes by age
+  # Give the copy a fresh mtime too, so a sweep in another process does not mistake it for a
+  # leftover from an interrupted run.
+  touch -- "$d" 2>/dev/null || { rm -rf -- "$d"; return 1; }
   printf '%s\n' "$d"
 }
 claude_cfg_new() { # for sandbox_for: a per-run copy, cleaned by the next one or at exit
@@ -1697,9 +1706,12 @@ prep_worktree() {
   fi
   git -C "$WT_DIR" reset -q --hard && git "${GIT_X[@]}" -C "$WT_DIR" clean -qfd   # keeps installed deps
 }
-# push_wt <repo> <branch>: push HEAD, unless the new commits contain a credential.
-# rc 1 = push failed (patch saved in state/unpushed), rc 2 = blocked by the secret scan (patch saved
-# in state/blocked). Alerts either way. On rc 1, UNPUSHED is the saved patch.
+# push_wt <repo> <branch> [expected-tip] [saved-fix-record]: push HEAD, unless the new commits contain
+# a credential. When saved-fix-record is given, note the commit about to be pushed (signing or
+# replaying can change its id) before the push, keeping the record's mtime, so a run killed after
+# the push recognises the tip as its own write. rc 1 = push failed (patch saved in state/unpushed),
+# rc 2 = blocked by the secret scan (patch saved in state/blocked). Alerts either way. On rc 1,
+# UNPUSHED is the saved patch.
 UNPUSHED=""
 push_wt() {
   local new kind p lease=(); UNPUSHED=""
@@ -1712,10 +1724,15 @@ push_wt() {
     return 2
   fi
   local signed=0; sign_new && signed=1
-  # <record> (optional): note the commit about to be pushed (applying and signing change its id), so a
-  # run killed right after the push recognises the tip as its own. Its age, and so its mtime, is kept.
   if [[ -n ${4:-} ]]; then
-    jq -c --arg c "$(git -C "$WT_DIR" rev-parse HEAD)" '.commit=$c' "$4" > "$4.tmp" && touch -r "$4" "$4.tmp" && mv "$4.tmp" "$4"
+    local jc tmpf
+    jc=$(git -C "$WT_DIR" rev-parse HEAD 2>/dev/null) || return 1
+    tmpf=$(umask 077; mktemp "$4.tmp.XXXXXX") || return 1
+    if ! jq -c --arg commit "$jc" '.commit = $commit' "$4" > "$tmpf" ||
+       ! touch -r "$4" "$tmpf" || ! mv -f -- "$tmpf" "$4"; then
+      rm -f -- "$tmpf"
+      log "  couldn't update the saved fix record; retrying next tick"; return 1
+    fi
   fi
   # <expected tip> (optional): push only if the branch is still exactly there. A lease alone would also
   # allow a non-fast-forward, so it is used only when HEAD descends from that tip.
@@ -2833,27 +2850,30 @@ shelve_unpushed() {
   log "  not replaying $(basename "$2"): $4 (moved to state/unpushed/stale)"
   notify normal "pr-autopilot: saved work not published" "$3: $4. The commits are in $STATE/unpushed/stale/$(basename "$2")" "shelved $2"
 }
-# replay_fix <record> <patch> <sidecar>: finish a saved fix (see fix_pr). The PR must still be the
-# bot's, and the branch must be where the fix left it: if it moved, shelf it; never rebase it.
-# 0 = it did work (or backed off), 1 = nothing happened.
-# replay_fix_allowed (uses replay_fix's variables): 0 the PR may still be written to; 1 it may not (the
-# record is shelved); 2 couldn't ask, which is not a verdict on the PR: keep the work and try again in 6h.
-replay_fix_allowed() {
-  info=$(gh pr view "$n" -R "$OWNER/$repo" --json state,labels 2>/dev/null) || { touch "${j%.json}.tried"; return 2; }
+# fix_pr_state <repo> <n>: print why a saved fix must not be pushed (the PR is not open, lost the
+# autopilot label, or is parked), or nothing when still eligible. rc 2 = GitHub lookup failed.
+fix_pr_state() {
+  local info state labels
+  info=$(gh pr view "$2" -R "$OWNER/$1" --json state,labels 2>/dev/null) || return 2
   state=$(jq -r .state <<<"$info"); labels=$(jq -r '[.labels[].name] | join(",")' <<<"$info")
-  if [[ $state != OPEN ]]; then shelve_unpushed "$j" "$p" "$repo" "the PR is $state"; return 1; fi
-  if [[ ,$labels, != *",$LABEL,"* ]]; then shelve_unpushed "$j" "$p" "$repo" "the PR lost its $LABEL label"; return 1; fi
+  if [[ $state != OPEN ]]; then printf 'the PR is %s\n' "$state"; return 1; fi
+  if [[ ,$labels, != *",$LABEL,"* ]]; then printf 'the PR lost its %s label\n' "$LABEL"; return 1; fi
   if [[ ,$labels, == *",$LABEL-needs-human,"* || ,$labels, == *",$LABEL-stuck,"* ]]; then
-    shelve_unpushed "$j" "$p" "$repo" "the PR is parked ($labels)"; return 1
+    printf 'the PR is parked (%s)\n' "$labels"; return 1
   fi
   return 0
 }
+# replay_fix <record> <patch> <sidecar>: finish a saved fix (see fix_pr). The PR must still be the
+# bot's, and the branch must be where the fix left it: if it moved, shelf it; never rebase it.
+# 0 = it did work (or backed off), 1 = nothing happened.
 replay_fix() {
-  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot
+  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot reason
   repo=$(jq -r .repo <<<"$out"); n=$(jq -r .n <<<"$out"); branch=$(jq -r .branch <<<"$out")
   head=$(jq -r .head <<<"$out"); commit=$(jq -r .commit <<<"$out")
-  replay_fix_allowed; rc=$?
-  (( rc == 0 )) || return $(( rc == 1 ))
+  # a failed lookup is not a verdict on the PR: keep the work and try again in 6h
+  reason=$(fix_pr_state "$repo" "$n"); rc=$?
+  if (( rc == 2 )); then touch "${j%.json}.tried"; return 0; fi
+  if (( rc == 1 )); then shelve_unpushed "$j" "$p" "$repo" "$reason"; return 1; fi
   log "finishing the saved fix for $repo#$n"
   ENGINE=$(jq -r '.engine // "unknown:unknown"' <<<"$out"); set_attribution
   [[ $DRY_RUN == 1 ]] && { log "  DRY-RUN: would apply $(basename "$p") and finish the fix"; return 0; }
@@ -2877,9 +2897,13 @@ replay_fix() {
     [[ $res == null && -n $(jq -r '.base_sha // ""' <<<"$out") ]] && prot=$(jq -r .base_sha <<<"$out")
     bad=$(protected_touched "$WT_DIR" "$prot")
     [[ -n $bad ]] && { shelve_unpushed "$j" "$p" "$repo" "it touches protected paths ($(tr '\n' ' ' <<<"$bad"))"; return 1; }
+    # Re-check immediately before pushing: the PR may have been parked or lost its label while
+    # the worktree was being prepared. GitHub's push cannot atomically consume PR metadata, so
+    # keep the unchecked window as small as possible.
+    reason=$(fix_pr_state "$repo" "$n"); rc=$?
+    if (( rc == 2 )); then touch "${j%.json}.tried"; return 0; fi
+    if (( rc == 1 )); then shelve_unpushed "$j" "$p" "$repo" "$reason"; return 1; fi
     ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD")
-    replay_fix_allowed; rc=$?   # applying took a while: the owner may have parked or closed it since
-    (( rc == 0 )) || return $(( rc == 1 ))
     push_wt "$repo" "$branch" "$rh" "$j"; rc=$?
     if (( rc == 1 )); then   # still can't push: keep the original pair, drop push_wt's new copy
       [[ -n $UNPUSHED ]] && rm -f "$UNPUSHED"; touch "${j%.json}.tried"; return 0
