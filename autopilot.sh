@@ -155,11 +155,12 @@ known_secrets() { # one per line; never logged
     for f in "$HOME"/.local/share/{opencode,kilo}/auth.json "$HOME/.claude/.credentials.json"; do
       [[ -f $f ]] && jq -r '.. | strings' "$f" 2>/dev/null
     done
-    # the bot's own kilo account store (file backend): the .cred records hold its credentials,
-    # and the history keeps values a refresh has since replaced. Only credential-named fields:
-    # a handle or provider name in the blocklist would block unrelated posts forever.
-    kilo_secret_values
+    # the bot's own kilo account store (file backend): the history keeps values the service has
+    # confirmed, and pending keeps values observed around an active run until they are promoted or
+    # no saved publication needs them. The writable selected .cred record is never read directly:
+    # a rejected or agent-written value there must not block unrelated posts.
     [[ -f $STATE/kilo-secret-history ]] && kilo_secret_shape < "$STATE/kilo-secret-history"
+    [[ -f $STATE/kilo-secret-pending ]] && kilo_secret_shape < "$STATE/kilo-secret-pending"
     [[ -f $CLAUDE_TOKEN_FILE ]] && cat "$CLAUDE_TOKEN_FILE"; echo
     [[ -f $NTFY_TOPIC_FILE ]] && head -n 1 "$NTFY_TOPIC_FILE" 2>/dev/null; echo
     [[ -f $NTFY_AUTH_FILE ]] && sed -nE 's/^[Aa]uthorization:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+//p' "$NTFY_AUTH_FILE" 2>/dev/null; echo
@@ -342,14 +343,24 @@ kilo_secret_values() {
 # Keep every real credential the store has held (state/ is never bound into a sandbox), but only
 # after Kilo's service accepts the active credential: a sandbox-written string must not become a
 # permanent global matcher. The shape check prunes junk already in the history.
-kilo_secret_snapshot() {
-  local h="$STATE/kilo-secret-history" f vals v hist need
+kilo_secret_snapshot() { # [observe]: observe=record unverified active values around a Kilo run
+  local observe=${1:-} h="$STATE/kilo-secret-history" p="$STATE/kilo-secret-pending" f vals v
+  local hist pend hist_new pend_new need
   hist=$(mktemp) || return 0
+  pend=$(mktemp) || { rm -f -- "$hist"; return 0; }
   if [[ -f $h ]]; then kilo_secret_shape < "$h" | awk 'NF && !seen[$0]++' > "$hist"; fi
+  if [[ -f $p ]]; then kilo_secret_shape < "$p" | awk 'NF && !seen[$0]++' > "$pend"; fi
   f=$(kilo_active_credential 2>/dev/null) || f=
   if [[ -n $f ]]; then
     vals=$(kilo_credential_values "$f" | awk 'NF && !seen[$0]++')
     if [[ -n $vals ]]; then
+      if [[ $observe == observe ]]; then
+        while IFS= read -r v; do
+          [[ -n $v ]] || continue
+          command grep -qxF -- "$v" "$hist" || command grep -qxF -- "$v" "$pend" ||
+            printf '%s\n' "$v" >> "$pend"
+        done <<<"$vals"
+      fi
       need=0
       while IFS= read -r v; do
         [[ -n $v ]] || continue
@@ -363,12 +374,34 @@ kilo_secret_snapshot() {
       fi
     fi
   fi
+  hist_new=$(mktemp) && pend_new=$(mktemp) || {
+    rm -f -- "$hist" "$pend" "${hist_new:-}" "${pend_new:-}"; return 0; }
+  local rc=0
   if [[ -s $hist || -e $h ]]; then
-    ( umask 077; awk 'NF && !seen[$0]++' "$hist" > "$h.new" && mv "$h.new" "$h" )
+    awk 'NF && !seen[$0]++' "$hist" > "$hist_new" &&
+      chmod 600 "$hist_new" && mv -f -- "$hist_new" "$h" || rc=1
+  else
+    rm -f -- "$hist_new"
   fi
-  local rc=$?
-  rm -f -- "$hist"
+  # A verified value is removed from pending: only unverified values stay in the scan set.
+  awk 'FILENAME==ARGV[1] { h[$0]=1; next } NF && !($0 in h) && !seen[$0]++' "$hist" "$pend" > "$pend_new" || rc=1
+  if (( rc == 0 )); then
+    if [[ -s $pend_new ]]; then
+      chmod 600 "$pend_new" && mv -f -- "$pend_new" "$p" || rc=1
+    else
+      rm -f -- "$pend_new" "$p"
+    fi
+  fi
+  rm -f -- "$hist" "$pend" "$pend_new" "$hist_new"
   return $rc
+}
+# Pending values are run-scoped: keep them while saved work could still publish that run's text,
+# then drop them so an unverified or agent-written value cannot block unrelated later posts.
+kilo_secret_pending_cleanup() {
+  local p="$STATE/kilo-secret-pending"
+  [[ -e $p ]] || return 0
+  [[ -n $(find "$STATE/unpushed" "$STATE/prs-pending" -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]] && return 0
+  rm -f -- "$p"
 }
 secret_in() { # text on stdin; succeeds if it holds a credential (prints the kind, never the value)
   local t; t=$(cat)
@@ -1088,7 +1121,7 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   elif [[ $ag == none ]]; then home="$STATE/scratch/home"; cache="$STATE/scratch/cache"; cfg=$AGENT_CFG; data="$STATE/scratch/data"
   else
     agent_dirs "$ag" || return 1
-    [[ $ag == kilo ]] && kilo_secret_snapshot   # remember credentials a run may refresh away
+    [[ $ag == kilo ]] && kilo_secret_snapshot observe   # remember credentials a run may refresh away
     if (( AGENT_LEARN )); then
       # Learning allows every host, so it must not hand an agent its real session history or
       # writable production state: a scratch home/cache/data with only the login material copied.
@@ -1353,7 +1386,7 @@ free_step() {
   # A credential that first appears during the run (and stays) must still reach the guard. One
   # that appears and vanishes within the run is not observable from the host; generic patterns
   # still apply to it.
-  [[ $agent == kilo ]] && kilo_secret_snapshot
+  [[ $agent == kilo ]] && kilo_secret_snapshot observe
   return $rc
 }
 
@@ -2509,14 +2542,16 @@ save_fix_record() {
       engine:$engine, result:$result, threads:$threads, cr_body_issues:$cbi}' > "$f") || { rm -f "$f"; return 1; }
 }
 
-# thread_replied <thread-id>: 0 = the bot's decline reply is already on it, 1 = it is not, 2 = unknown.
-# Used only when replaying a fix whose push already happened, so a finish that was cut short does
-# not post the same reply twice.
+# thread_replied <thread-id> <reply-body>: 0 = that exact reply is the thread's latest comment,
+# 1 = it is not, 2 = unknown. Used only when replaying a fix whose push already happened, so a
+# finish that was cut short does not post the same reply twice. Matching the exact body of the
+# current result (and being the latest comment) ties acknowledgement to this fix, not an older
+# decline the reviewer reopened.
 thread_replied() {
   local body
   body=$(gh api graphql -f id="$1" -f query='query($id:ID!){node(id:$id){... on PullRequestReviewThread{comments(last:100){nodes{author{login} body}}}}}' 2>/dev/null) || return 2
-  [[ $(jq -r --arg o "$OWNER" 'any(.data.node.comments.nodes[]?; (.author.login // "") == $o
-      and ((.body // "") | startswith("Not applying this:") and contains("_(pr-autopilot)_")))' <<<"$body" 2>/dev/null) == true ]] && return 0
+  [[ $(jq -r --arg o "$OWNER" --arg b "$2" '(.data.node.comments.nodes // []) | last // {} |
+      ((.author.login // "") == $o and (.body // "") == $b)' <<<"$body" 2>/dev/null) == true ]] && return 0
   return 1
 }
 
@@ -2545,16 +2580,16 @@ finish_fix() {
     [[ -z $tid ]] && continue
     reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
     if [[ -n $reason ]]; then
-      local post=1
+      local post=1 reply="Not applying this: $reason
+
+_(pr-autopilot)_"
       if (( recover )); then
-        thread_replied "$tid"; tr=$?
+        thread_replied "$tid" "$reply"; tr=$?
         (( tr == 1 )) || { post=0; log "  not replying to thread $tid again ($( (( tr == 0 )) && echo 'the reply is there' || echo "couldn't check" ))"; }
       fi
       if (( post )); then
         safe_text "thread reply" "$repo#$n" "$reason" || continue
-        gh api graphql -f id="$tid" -f body="Not applying this: $reason
-
-_(pr-autopilot)_" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || continue
+        gh api graphql -f id="$tid" -f body="$reply" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || continue
       fi
     elif (( ahead == 0 )); then continue
     else
@@ -3111,12 +3146,15 @@ EOF
 
 # ------------------------------------------------------------------ main ----
 # fix_more_window: seconds into a tick during which another queued PR may start: FIX_MORE_WITHIN,
-# shortened so a worst-case free fix (deps 10m + two kilo login probes + FREE_TIMEOUT +
-# FREE_NUDGE_TIMEOUT) ends inside the service's 65min TimeoutStartSec. Negative = never.
+# shortened so a worst-case free fix (deps 10m + two kilo login probes + up to four credential
+# verification waits around the two turns + FREE_TIMEOUT + FREE_NUDGE_TIMEOUT) ends inside the
+# service's 65min TimeoutStartSec. Negative = never.
 fix_more_window() {
-  local w=$(( ${FIX_MORE_WITHIN:-15} * 60 )) probes=0 a
-  for a in "${FREE_AGENTS[@]}"; do [[ ${a%%:*} == kilo ]] && { probes=120; break; }; done
-  local cap=$(( 3900 - 600 - probes - $(dur_secs "$FREE_TIMEOUT") - $(dur_secs "$FREE_NUDGE_TIMEOUT") ))
+  local w=$(( ${FIX_MORE_WITHIN:-15} * 60 )) probes=0 verifies=0 a
+  for a in "${FREE_AGENTS[@]}"; do
+    [[ ${a%%:*} == kilo ]] && { probes=120; verifies=$(( 4 * ${KILO_VERIFY_TIMEOUT:-45} )); break; }
+  done
+  local cap=$(( 3900 - 600 - probes - verifies - $(dur_secs "$FREE_TIMEOUT") - $(dur_secs "$FREE_NUDGE_TIMEOUT") ))
   echo $(( w < cap ? w : cap ))
 }
 tick_stderr_restore() { # close the tee pipe so its output is fully flushed before main() exits
@@ -3174,7 +3212,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
     sleep 5
   done
   (( w > 0 && w <= 12 )) && log "  waited $(( w * 5 ))s for the network"
-  [[ $DRY_RUN == 1 ]] || { flush_ntfy; kilo_secret_snapshot; }
+  [[ $DRY_RUN == 1 ]] || { kilo_secret_pending_cleanup; flush_ntfy; kilo_secret_snapshot; }
   apply_free_ranking
   if [[ ${FREE_AUTO:-0} == 1 && $DRY_RUN != 1 ]]; then
     local order="${FREE_AGENTS[*]}" old; old=$(cat "$STATE/free-order" 2>/dev/null)
@@ -3190,8 +3228,8 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
   # agent can fix, nor discovery (2026-11-08: hyprland-mcp#24 blocked everything 18:20-18:58).
   # A tick that is done within FIX_MORE_WITHIN minutes takes the next queued PR too, but only with a
   # free model (Claude stays at one fix per tick) and only while a worst-case free fix (deps 10m +
-  # run 30m + nudge 5m) still ends inside the service's 65min timeout (2026-11-09: backlogs of 2-3
-  # PRs sat a tick each after 2-10 minute fixes).
+  # run 30m + nudge 5m + kilo verification waits) still ends inside the service's 65min timeout
+  # (2026-11-09: backlogs of 2-3 PRs sat a tick each after 2-10 minute fixes).
   local fpr fr fn round fixed=0 worked=0 FREE_ONLY="" more_within; more_within=$(fix_more_window)
   for fpr in "${FIX_QUEUE[@]}"; do
     if (( fixed )) && (( EPOCHSECONDS - tick_start > more_within )); then break; fi
@@ -3233,6 +3271,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
   daily_digest || true
   housekeeping || true
   daily_doctor || true
+  kilo_secret_pending_cleanup
   tick_stderr_restore
 }
 
@@ -4165,7 +4204,7 @@ model_refresh() {
   local MODELS_CACHED_ONLY=1; "$@"
 }
 main() {
-trap 'cleanup_claude_cfg' EXIT
+trap 'cleanup_claude_cfg; kilo_secret_pending_cleanup' EXIT
 case "${1:-tick}" in
   tick)   tick ;;
   usage)  lock_cli; probe_usage | jq . ;;
@@ -4176,7 +4215,7 @@ case "${1:-tick}" in
   status) show_status ;;
   doctor) doctor ;;
   version) bot_version ;;
-  models) lock_cli; show_models ;;
+  models) [[ ! -e $HERE/PAUSE ]] || { echo "PAUSE file present: not listing models (rm PAUSE to resume)"; exit 1; }; lock_cli; show_models ;;
   trial)  # trial [agent:model ...|all|new]: try free models on the trial task now (free; no Claude)
     lock_cli; shift; case ${1:-new} in
       all) mapfile -t specs < <(list_free_models) ;;

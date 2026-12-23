@@ -70,12 +70,15 @@ keys) or the exact value of your own gh/opencode/kilo/Claude logins. A hit is bl
 push is saved as a patch in `state/blocked/` (mode 600) and the PR gets `autopilot-needs-human`. Notifications
 that would carry such text are withheld too.
 The bot follows Kilo's own account store (`state/agents/kilo/data/kilo-uts`), so a token Kilo refreshes
-away is still treated as yours. `state/kilo-secret-history` keeps only Kilo grant-shaped values (its P-256
-private key or a `kilo_` refresh token). New values enter it only after the pinned Kilo client, run on an
-isolated copy of the active credential and keyring, returns a validated authenticated account profile
-(`kilo profile --json` with non-empty name and email); rejected credentials, empty or error output, and
-values an agent writes on its own never enter the permanent history, and old non-grant junk in it is pruned
-automatically. If a post is still
+away is still treated as yours. Values observed at the start and end of a Kilo run are recorded in
+`state/kilo-secret-pending` (mode 600) before verification, so a credential replaced during the run remains
+scanned even if verification fails; pending values stay for the rest of the tick and while a saved
+publication could still carry that run's text, then are dropped. Values enter the permanent
+`state/kilo-secret-history` only after the pinned
+Kilo client, run on an isolated copy of the active credential and keyring, returns a validated authenticated
+account profile (`kilo profile --json` with non-empty name and email); the writable selected `.cred` record
+is not scanned directly, and rejected credentials, empty or error output, and values an agent writes on its
+own never enter the permanent history. Old non-grant junk in it is pruned automatically. If a post is still
 blocked by a stale token and it plainly isn't one, inspect the history without sharing it, remove that
 line and the `.cred` record holding it under `state/agents/kilo/data/`, and keep the other lines, which
 may be real tokens Kilo has since replaced.

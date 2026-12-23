@@ -129,7 +129,8 @@ eq  "dur_secs 2h"                      7200 "$(dur_secs 2h)"
 eq  "cool_file name"                   "$STATE/agentcool/kilo_kilo_kilo-auto_free" "$(cool_file kilo:kilo/kilo-auto/free)"
 eq  "multi-fix window, defaults (no kilo)" 900 "$(FREE_AGENTS=(opencode:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
 eq  "multi-fix window, 45m runs (no kilo)" 300 "$(FREE_AGENTS=(opencode:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
-eq  "multi-fix window, kilo login probes reserved" 180 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, kilo probes and verification waits reserved" 0 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, custom kilo verification timeout reserved" 100 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m KILO_VERIFY_TIMEOUT=20 fix_more_window)"
 ok  "multi-fix window, 55m runs: none" test "$(FIX_MORE_WITHIN=15 FREE_TIMEOUT=55m FREE_NUDGE_TIMEOUT=5m fix_more_window)" -lt 0
 eq  "multi-fix window, off"            0 "$(FIX_MORE_WITHIN=0 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
 
@@ -1389,15 +1390,16 @@ late() ( st=$(mktemp -d); cp "$SRC" "$st/autopilot.sh"; cp "$W/config.sh" "$st/c
   for f in autopilot.sh config.sh; do SWAP=$f bash "$st/autopilot.sh" migrate-agents 2>&1 | grep -c 'changed while'; done
   bash "$st/autopilot.sh" migrate-agents 2>&1 | grep -c '^migrated'
   : > "$st/PAUSE"; bash "$st/autopilot.sh" learn-hosts 2>&1 | grep -c 'PAUSE file present'
+  bash "$st/autopilot.sh" models 2>&1 | grep -c 'PAUSE file present'
   rm -rf "$st" )
-eq "cli: a swapped pair is refused, and PAUSE stops learn-hosts" $'1\n1\n1\n1' "$(late)"
+eq "cli: a swapped pair is refused, and PAUSE stops learn-hosts and models" $'1\n1\n1\n1\n1' "$(late)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
   # stuck protected unicode secret pushfail rewound reparked interrupted recover recover-replied
-  # base-merge base-merge-bad
+  # recover-old base-merge base-merge-bad
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1433,7 +1435,7 @@ if declare -F replay_fix >/dev/null; then
     case $mode in
       moved) git -C "$wt" checkout -q side; echo other >> "$wt/f"; git -C "$wt" commit -qam other
              git -C "$wt" push -q origin side; git -C "$wt" checkout -q --detach "$head"; git -C "$wt" fetch -q origin ;;
-      recover|recover-replied) git -C "$wt" push -q origin "$fix:refs/heads/side"; git -C "$wt" fetch -q origin
+      recover|recover-replied|recover-old) git -C "$wt" push -q origin "$fix:refs/heads/side"; git -C "$wt" fetch -q origin
              git -C "$wt" checkout -q --detach "$fix" ;;
     esac
     # push_wt pushes https://github.com/$OWNER/r.git: send that to the local remote
@@ -1463,9 +1465,16 @@ if declare -F replay_fix >/dev/null; then
           else cat "$root/pr.json"; fi ;;
         *resolveReviewThread*) echo "resolve $tid" >> "$root/actions"; echo '{}' ;;
         *addPullRequestReviewThreadReply*) echo "reply $tid" >> "$root/actions"; echo '{}' ;;
-        *"comments(last:100)"*) if [[ -f $root/replied ]]; then
-            jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[{author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"}]}}}}'
-          else echo '{"data":{"node":{"comments":{"nodes":[]}}}}'; fi ;;
+        *"comments(last:100)"*) case $mode in
+            recover-replied) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
+              {author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"},
+              {author:{login:"coderabbitai"},body:"For clarity, still applies"},
+              {author:{login:$o},body:"Not applying this: not a bug\n\n_(pr-autopilot)_"}]}}}}' ;;
+            recover-old) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
+              {author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"},
+              {author:{login:"coderabbitai"},body:"For clarity, still applies"}]}}}}' ;;
+            *) echo '{"data":{"node":{"comments":{"nodes":[]}}}}' ;;
+          esac ;;
         *) return 0 ;;
       esac; }
     # the branch changes after it was checked, just before the push
@@ -1528,6 +1537,8 @@ if declare -F replay_fix >/dev/null; then
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr recover)"
   eq "fix replay: ...and does not reply twice when the reply is there" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t1 resolve t2 " "$(fr recover-replied)"
+  eq "fix replay: an earlier decline on a reopened thread is not this fix's reply" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr recover-old)"
   # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
   eq "fix replay: upstream .github changes from a base merge are not held against it" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"
@@ -1908,7 +1919,7 @@ ks_bot() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
     "$(known_secrets | grep -cxF "$k2")" "$(known_secrets | grep -cxF "$r2")" \
     "$(known_secrets | grep -c keanehatescoding)" "$(known_secrets | grep -cxF "$k3")" \
     "$(known_secrets | grep -cxF "$r3")" "$(known_secrets | grep -cxF "$k4")"; rm -rf "$st" )
-eq "secrets: the selected kilo credential and validated history are scanned only" "1 1 1 1 0 0 0 0" "$(ks_bot)"
+eq "secrets: only validated history (not the writable selected Kilo record) is scanned" "0 0 1 1 0 0 0 0" "$(ks_bot)"
 # a token that kilo refreshed away after it appeared in output is still a known secret, after the
 # service confirms it; an unconfirmed/sandbox-written value never enters the permanent history
 ks_snap() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts"
@@ -2008,6 +2019,50 @@ SH
     "$(grep -cxF "$k" "$STATE/kilo-secret-history")" "$(grep -cxF "$r" "$STATE/kilo-secret-history")"
   rm -rf "$st" )
 eq "secrets: a rejected active credential never enters the history; a confirmed one does" "rejected=0 accepted=2 ok=11" "$(kvs_real)"
+# run-scoped pending values: an unverified credential observed before a run stays scanned after the
+# run refreshes it away, is not promoted until verified, and is dropped once no saved work can carry it
+ks_pending() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  local k1 r1 k2 r2 active verify=1 pre_catch pre_hist post_hist post_old post_new mode kept gone old_after
+  k1=$(kilo_tkey 1); r1=$(kilo_tref 1); k2=$(kilo_tkey 2); r2=$(kilo_tref 2)
+  active="$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$active"
+  kilo_active_credential() { echo "$active"; }
+  kilo_verify_grant() { return "$verify"; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
+  kilo_secret_snapshot observe
+  pre_catch=$(secret_in <<<"x $k1 y")
+  pre_hist=$([[ -f $STATE/kilo-secret-history ]] && wc -l < "$STATE/kilo-secret-history" || echo 0)
+  jq -n --arg k "$k2" --arg r "$r2" '{grant:{key:$k,refresh:$r}}' > "$active"
+  verify=0; kilo_secret_snapshot observe
+  post_hist=$(wc -l < "$STATE/kilo-secret-history")
+  post_old=$(known_secrets | grep -cxF "$k1"); post_new=$(known_secrets | grep -cxF "$k2")
+  mode=$(stat -c %a "$STATE/kilo-secret-pending")
+  mkdir -p "$STATE/unpushed"; echo '{}' > "$STATE/unpushed/x.json"
+  kilo_secret_pending_cleanup; kept=$([[ -f $STATE/kilo-secret-pending ]] && echo yes || echo no)
+  rm -f "$STATE/unpushed/x.json"; kilo_secret_pending_cleanup
+  gone=$([[ -f $STATE/kilo-secret-pending ]] && echo no || echo yes)
+  old_after=$(known_secrets | grep -cxF "$k1")
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$pre_catch" "$pre_hist" "$post_hist" "$post_old" "$post_new" "$mode" "$kept" "$gone" "$old_after"
+  rm -rf "$st" )
+eq "secrets: unverified run values stay pending and are scanned after a refresh" \
+   "one of your own tokens|0|2|1|1|600|yes|yes|0" "$(ks_pending)"
+# a snapshot outside a run only verifies/promotes: an unverified writable record does not create pending
+ks_unobserved() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  local k1 r1 active
+  k1=$(kilo_tkey 1); r1=$(kilo_tref 1)
+  active="$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$active"
+  kilo_active_credential() { echo "$active"; }
+  kilo_verify_grant() { return 1; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
+  kilo_secret_snapshot
+  printf '%s|%s\n' "$([[ -e $STATE/kilo-secret-pending ]] && echo pending || echo none)" "$(known_secrets | grep -cxF "$k1")"
+  rm -rf "$st" )
+eq "secrets: an unverified selected record does not block unrelated posts" "none|0" "$(ks_unobserved)"
 # a reset can move vibe's key out of its live home while a saved reply still depends on it
 ks_vibe() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
   mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep.stale-1/.vibe" "$AGENT_ROOT/vibe/home/.vibe"
@@ -2172,7 +2227,7 @@ r6_egress_pid_reuse() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; mkdir -p "$st/e
   echo "$a $b"; rm -rf "$st" )
 eq "r6: egress restart does not signal PIDs reused from its pid files" "alive alive" "$(r6_egress_pid_reuse)"
 
-has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg' EXIT" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
+has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg; kilo_secret_pending_cleanup' EXIT" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
