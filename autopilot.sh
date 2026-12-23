@@ -1554,7 +1554,7 @@ prep_worktree() {
 # in state/blocked). Alerts either way. On rc 1, UNPUSHED is the saved patch.
 UNPUSHED=""
 push_wt() {
-  local new kind p; UNPUSHED=""
+  local new kind p lease=(); UNPUSHED=""
   new=$(git -C "$WT_DIR" log --format=%B HEAD --not --remotes
         git -C "$WT_DIR" log -p --no-ext-diff --diff-merges=remerge --format= HEAD --not --remotes | $GREP -E '^[+]' | $GREP -vE '^[+]{3} ')
   if kind=$(secret_in <<<"$new"); then
@@ -1564,7 +1564,11 @@ push_wt() {
     return 2
   fi
   local signed=0; sign_new && signed=1
-  if ! git "${GIT_AUTH[@]}" -C "$WT_DIR" push -q "https://github.com/$OWNER/$1.git" "HEAD:refs/heads/$2"; then
+  # <expected tip> (optional): push only if the branch is still exactly there. A lease alone would also
+  # allow a non-fast-forward, so it is used only when HEAD descends from that tip.
+  [[ -n ${3:-} ]] && lease=("--force-with-lease=refs/heads/$2:$3")
+  if ! { [[ -z ${3:-} ]] || git -C "$WT_DIR" merge-base --is-ancestor "$3" HEAD; } ||
+     ! git "${GIT_AUTH[@]}" -C "$WT_DIR" push -q "${lease[@]}" "https://github.com/$OWNER/$1.git" "HEAD:refs/heads/$2"; then
     # The next prep_worktree resets the worktree, so keep the work (2026-11-08: a fix was lost this way)
     p="$STATE/unpushed/$1-$(date +%F-%H%M%S).patch"
     mkdir -p "$STATE/unpushed"
@@ -2715,7 +2719,7 @@ replay_fix() {
     bad=$(protected_touched "$WT_DIR" "$prot")
     [[ -n $bad ]] && { shelve_unpushed "$j" "$p" "$repo" "it touches protected paths ($(tr '\n' ' ' <<<"$bad"))"; return 1; }
     ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD")
-    push_wt "$repo" "$branch"; rc=$?
+    push_wt "$repo" "$branch" "$rh"; rc=$?
     if (( rc == 1 )); then   # still can't push: keep the original pair, drop push_wt's new copy
       [[ -n $UNPUSHED ]] && rm -f "$UNPUSHED"; touch "${j%.json}.tried"; return 0
     fi
@@ -2732,7 +2736,8 @@ replay_fix() {
   return 0
 }
 
-replay_unpushed() { # [fix]: with "fix", publish only saved fixes (they open no PR, so need no work slot)
+replay_unpushed() { # [fix|sweep]: "fix" publishes only saved fixes (no PR opened, so no work slot needed);
+                    # "sweep" publishes nothing. Both still retire expired and unreplayable records.
   [[ -e $HERE/PAUSE ]] && return 1
   local j p out repo base issue branch busy bad rc kind only=${1:-}
   busy=$(jq -r '.data.search.nodes[].repository.name' "$STATE/prs.raw.json" 2>/dev/null)
@@ -2754,6 +2759,7 @@ replay_unpushed() { # [fix]: with "fix", publish only saved fixes (they open no 
       else shelve "older than $REPLAY_DAYS days"; fi
       continue
     fi
+    [[ $only == sweep ]] && continue
     if [[ $kind == fix ]]; then replay_fix "$j" "$p" "$out" && return 0; continue; fi
     [[ $only == fix ]] && continue
     base=$(jq -r .base <<<"$out")
@@ -3016,7 +3022,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
     wait_handoff "$fr" "$fn" "$(jq -r .head <<<"$fpr")" "$WHY"
   done
   replay_pending_prs   # PRs whose branch is pushed but whose PR failed (no agent, no discovery turn)
-  if (( fixed )); then :
+  if (( fixed )); then replay_unpushed sweep   # the tick is used up, but old records must still retire
   # Parked PRs (needs-human, stuck, ready but not mergeable by the bot) wait on the owner, so they don't hold a slot; a backlog of
   # 2x MAX_OPEN_PRS open bot PRs still stops new work.
   elif (( OPEN_COUNT - PARKED_COUNT < MAX_OPEN_PRS && OPEN_COUNT < 2 * MAX_OPEN_PRS )); then
@@ -3969,7 +3975,7 @@ lock_cli() { # a CLI command that builds sandboxes shares the agents' dirs with 
 model_refresh() {
   if [[ -n ${TICK_LOCKED:-} ]]; then "$@"; return; fi
   if ! exec 8>"$STATE/lock"; then local MODELS_CACHED_ONLY=1; "$@"; return; fi
-  if flock -n 8; then "$@"; local rc=$?; flock -u 8; exec 8>&-; return $rc; fi
+  if flock -n 8 && pair_unchanged; then "$@"; local rc=$?; flock -u 8; exec 8>&-; return $rc; fi
   exec 8>&-
   local MODELS_CACHED_ONLY=1; "$@"
 }

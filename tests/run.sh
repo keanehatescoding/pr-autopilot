@@ -1147,6 +1147,10 @@ mf() ( st=$(mktemp -d); STATE=$st
   cached() { echo "cached=${MODELS_CACHED_ONLY:-0}"; }
   model_refresh cached
   rm -rf "$st" )
+mf2() ( st=$(mktemp -d); STATE=$st; unset TICK_LOCKED; pair_unchanged() { return 1; }
+  eval "$(sed -n '/^model_refresh() {/,/^}/p' "$SRC")"
+  model_refresh eval 'echo "cached=${MODELS_CACHED_ONLY:-0}"'; rm -rf "$st" )
+eq "cli: a swapped pair leaves the refresh on the cached list" "cached=1" "$(mf2)"
 eq "cli: a tick holding the lock leaves the refresh on the cached list" "$(printf 'ran\ncached=1')" "$(mf)"
 # cached-only never lists models (that can start an agy sandbox), even with a stale cache
 mc() ( st=$(mktemp -d); STATE=$st; FREE_SKIP=(); echo kilo:x:free > "$st/models.txt"; touch -d '3 days ago' "$st/models.txt"
@@ -1351,9 +1355,10 @@ fixonly() ( st=$(mktemp -d); STATE=$st; mkdir -p "$st/unpushed"; notify() { :; }
   mk() { echo "{\"repo\":\"r\",\"kind\":\"$2\"}" > "$st/unpushed/$1.json"; : > "$st/unpushed/$1.patch"; }
   mk new discovery; mk fix fix; mk old discovery; touch -d '30 days ago' "$st/unpushed/old.json"
   replay_fix() { echo "fix:${1##*/}"; rm "$1" "$2"; return 0; }; prep_worktree() { echo prepared; return 1; }
+  replay_unpushed sweep; [[ -f $st/unpushed/fix.json && ! -f $st/unpushed/old.json ]] && echo swept
   replay_unpushed fix; replay_unpushed fix; echo "$(ls "$st/unpushed/"*.json | wc -l) $(ls "$st/unpushed/stale/"*.json | wc -l)"
   rm -rf "$st" )
-eq "replay: with no free slot only fixes publish, and old work still expires" $'fix:fix.json\n1 1' "$(fixonly)"
+eq "replay: with no free slot only fixes publish, and old work still expires" $'swept\nfix:fix.json\n1 1' "$(fixonly)"
 # a script or config swapped after it was loaded must not be used under the lock
 pair() ( st=$(mktemp -d); HERE=$st; SELF=$st/a.sh; : > "$SELF"; echo x=1 > "$st/config.sh"
   SELF_ID=$(stat -L -c %d:%i "$SELF"); CONFIG_ID=$(config_id)
@@ -1375,7 +1380,7 @@ has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(gre
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
-  # stuck protected unicode secret pushfail recover recover-replied base-merge base-merge-bad
+  # stuck protected unicode secret pushfail rewound recover recover-replied base-merge base-merge-bad
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1443,6 +1448,8 @@ if declare -F replay_fix >/dev/null; then
           else echo '{"data":{"node":{"comments":{"nodes":[]}}}}'; fi ;;
         *) return 0 ;;
       esac; }
+    # the branch changes after it was checked, just before the push
+    [[ $mode == rewound ]] && sign_new() { git --git-dir "$remote" update-ref -d refs/heads/side; return 1; }
     before=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
     replay_unpushed >/dev/null 2>&1
     after=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
@@ -1451,10 +1458,12 @@ if declare -F replay_fix >/dev/null; then
       "$(ls "$STATE/unpushed/done"/*.json 2>/dev/null | wc -l)" \
       "$(ls "$STATE/unpushed/stale"/*.json 2>/dev/null | wc -l)" "$(ls "$STATE/blocked"/*.json 2>/dev/null | wc -l)" \
       "$([[ -e $STATE/unpushed/x.tried ]] && echo yes || echo no)" \
-      "$([[ $before != "$after" ]] && echo yes || echo no)" \
+      "$([[ -n $after && $before != "$after" ]] && echo yes || echo no)" \
       "$(ls "$STATE/grades" 2>/dev/null | wc -l)" "$(tr '\n' ' ' < "$root/actions")" )
   eq "fix replay: pushes for real, finishes the threads and moves the pair to done" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr ok)"
+  eq "fix replay: a branch changed after the check is not written, and the work is kept" \
+     "waiting=1 patches=1 done=0 stale=0 blocked=0 tried=yes pushed=no grades=0 actions=" "$(fr rewound)"
   eq "fix replay: a moved branch is shelved with a notification" \
      "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr moved)"
   for m in closed merged needs-human stuck; do

@@ -124,7 +124,10 @@ for flag in assume-unchanged skip-worktree; do
   git update-index --no-$flag config.sh
 done
 exec 8>state/lock; flock -n 8
+echo theirs > autopilot.sh.new; echo theirs > config.sh.new   # the lock holder's staging files
 out=$(inst --rollback fix1 msg)
+eq  "rollback: a refused run leaves another run's staging files" "theirs theirs" "$(cat autopilot.sh.new) $(cat config.sh.new)"
+rm -f autopilot.sh.new config.sh.new
 has "rollback: held tick lock refused" "holds state/lock" "$out"
 eq  "rollback: held tick lock not installed" fix5 "$(git describe --match 'fix[0-9]*')"
 exec 8>&-

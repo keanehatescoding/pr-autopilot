@@ -14,7 +14,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); cd "$HERE"
 SVC=${PR_AUTOPILOT_SERVICE:-pr-autopilot.service}
 die() { echo "install: $*" >&2; exit 1; }
-tmpmsg= config_bak= swapping=
+tmpmsg= config_bak= swapping= staging=
 # A rollback replaces two files, and no single rename covers both: it holds PAUSE (which every version
 # obeys) until they match a commit again, so even a killed rollback can't start agents on a mixed pair.
 PAUSE_MARK="install.sh: rollback unfinished"
@@ -27,7 +27,8 @@ on_exit() {
   if [[ -n $swapping && $(git rev-parse HEAD) == "$swapping" ]]; then   # interrupted before the commit
     restore; git reset -q HEAD -- autopilot.sh config.sh; unpause_if_consistent
   fi
-  rm -f "$HERE/autopilot.sh.new" "$HERE/config.sh.new" ${tmpmsg:+"$tmpmsg"}   # never leave a half-made install behind
+  [[ -z $staging ]] || rm -f "$HERE/autopilot.sh.new" "$HERE/config.sh.new"   # never leave a half-made install behind
+  [[ -z $tmpmsg ]] || rm -f "$tmpmsg"
 }
 trap on_exit EXIT
 trap 'exit 130' INT TERM HUP
@@ -71,7 +72,7 @@ if [[ $mode == rollback ]]; then
   if [[ -n $(find state/prs-pending -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]]; then
     die "PR text is waiting in state/prs-pending; let the bot open those PRs (or move the records aside) before rolling back: an older executable cannot read the newer kilo secret history"
   fi
-  cand=autopilot.sh.new
+  cand=autopilot.sh.new staging=1
   git show "$rollback:autopilot.sh" > "$cand"
   git show "$rollback:config.sh" > config.sh.new || die "no config.sh in $rollback"
   bash -n config.sh.new || die "syntax error in $rollback:config.sh"
@@ -164,6 +165,7 @@ if [[ $mode == rollback ]]; then
   [[ -e PAUSE ]] || echo "$PAUSE_MARK (to $rollback); run it again to finish. Removed automatically." > PAUSE
 fi
 if [[ $mode != rollback ]] || ! $script_same; then
+  staging=1
   [[ $cand -ef autopilot.sh.new ]] || cp "$cand" autopilot.sh.new
   if ! { chmod --reference=autopilot.sh autopilot.sh.new && mv autopilot.sh.new autopilot.sh; }; then   # atomic: a starting tick reads old or new, never half
     restore; die "couldn't replace autopilot.sh; put $bak back"
