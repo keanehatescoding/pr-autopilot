@@ -16,6 +16,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ~/Projects/pr-autopilot is a git repo itself: git run in a bot-made repo under state/ or repos/ must never fall
 # back to it (e.g. if a throwaway git init failed). Sandboxed agents never see it (--clearenv, /home tmpfs).
 export GIT_CEILING_DIRECTORIES="$HERE"
+# An install or rollback replaces this script and config.sh one at a time, without waiting for commands
+# that are still starting up. Remember which files this process loaded; whoever takes the lock checks.
+SELF=$HERE/${BASH_SOURCE[0]##*/}
+# fd 255 is bash's open handle on the running script, so it names the version actually being run
+if [[ ${BASH_SOURCE[0]} == "$0" && -e /proc/$$/fd/255 ]]; then SELF_ID=$(stat -L -c %d:%i /proc/$$/fd/255)
+else SELF_ID=$(stat -L -c %d:%i "$SELF"); fi
+config_id() { stat -L -c %d:%i:%y "$HERE/config.sh" 2>/dev/null; }
+CONFIG_ID=$(config_id)   # before sourcing: a swap during the read must count as a change
+pair_unchanged() { [[ $(stat -L -c %d:%i "$SELF" 2>/dev/null) == "$SELF_ID" && $(config_id) == "$CONFIG_ID" ]]; }
 # shellcheck source=config.sh
 source "$HERE/config.sh"
 
@@ -2723,9 +2732,9 @@ replay_fix() {
   return 0
 }
 
-replay_unpushed() {
+replay_unpushed() { # [fix]: with "fix", publish only saved fixes (they open no PR, so need no work slot)
   [[ -e $HERE/PAUSE ]] && return 1
-  local j p out repo base issue branch busy bad rc kind
+  local j p out repo base issue branch busy bad rc kind only=${1:-}
   busy=$(jq -r '.data.search.nodes[].repository.name' "$STATE/prs.raw.json" 2>/dev/null)
   shelve() { shelve_unpushed "$j" "$p" "$repo" "$1"; }   # <why>: keep the files for the owner
   while read -r j; do
@@ -2746,6 +2755,7 @@ replay_unpushed() {
       continue
     fi
     if [[ $kind == fix ]]; then replay_fix "$j" "$p" "$out" && return 0; continue; fi
+    [[ $only == fix ]] && continue
     base=$(jq -r .base <<<"$out")
     $GREP -qxF -- "$repo" <<<"$busy" && continue   # one bot PR per repo at a time
     issue=$(jq -r '.issue_number // 0' <<<"$out")
@@ -2925,6 +2935,7 @@ tick_stderr_restore() { # close the tee pipe so its output is fully flushed befo
 }
 tick() {
   exec 9>"$STATE/lock"; flock -n 9 || { log "previous tick still running"; exit 0; }
+  pair_unchanged || { log "autopilot.sh or config.sh changed while this tick was starting; the next tick uses the new files"; exit 0; }
   TICK_LOCKED=1
   IN_FLIGHT_SCANNED=; IN_FLIGHT_DISC_DAY=
   on_tick_abort() {
@@ -3020,6 +3031,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
     elif choose_engine "discover-$repo" 1; then discover "$repo"; worked=1
     else log "discovery waiting: $WHY"; fi
   else
+    replay_unpushed fix && worked=1   # also retires expired and unreplayable records
     log "$OPEN_COUNT bot PRs open, $PARKED_COUNT parked (max $MAX_OPEN_PRS active, $((2 * MAX_OPEN_PRS)) in all); not starting new work"
   fi
   # An idle tick (no fix, no discovery) tries one free model on the trial task (free; <= TRIAL_TIMEOUT)
@@ -3948,6 +3960,7 @@ show_status() {
 lock_cli() { # a CLI command that builds sandboxes shares the agents' dirs with a tick: serialize them
   exec 9>"$STATE/lock"
   flock -n 9 || { echo "a tick or another sandbox run is in progress; try again when it finishes"; exit 1; }
+  pair_unchanged || { echo "autopilot.sh or config.sh changed while this command was starting; run it again"; exit 1; }
   TICK_LOCKED=1
 }
 # model_refresh <command...>: listing models can start an agy sandbox, which resets agy's shared
@@ -3966,7 +3979,9 @@ case "${1:-tick}" in
   tick)   tick ;;
   usage)  lock_cli; probe_usage | jq . ;;
   selftest) lock_cli; selftest ;;
-  learn-hosts) lock_cli; learn_hosts ;;
+  learn-hosts) lock_cli
+    [[ ! -e $HERE/PAUSE ]] || { echo "PAUSE file present: not starting any agent (rm PAUSE to resume)"; exit 1; }
+    learn_hosts ;;
   status) show_status ;;
   doctor) doctor ;;
   version) bot_version ;;

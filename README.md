@@ -119,7 +119,10 @@ uncommitted edits. Before changing config.sh, stop the timer (`systemctl --user 
 and wait for any active tick to finish: a tick reads the working copy of config.sh as soon as it starts, and
 the running executable may not understand the new settings. After install.sh succeeds, run
 `./autopilot.sh migrate-agents` before restarting the timer or running any agent (agent_config creates the
-new Vibe directory, after which the old key cannot be moved automatically). If install.sh fails before its
+new Vibe directory, after which the old key cannot be moved automatically). Kilo now uses the bot's own
+login rather than your desktop one: if the bot only ever used your desktop login, run
+`./autopilot.sh kilo-login`, then `./autopilot.sh selftest` and check that Kilo shows `login=ok`. A rollback
+to a version that linked the desktop login needs that login to work again (`kilo auth list`). If install.sh fails before its
 commit (or is interrupted while replacing the files), inspect both `autopilot.sh` (compare with
 `state/autopilot.sh.bakN`) and `config.sh` (compare with `HEAD`; a rollback also backs up the pre-rollback
 config as `state/config.sh.bakN`), restore both to one consistent pre-install state (and unstage/restore
@@ -133,7 +136,7 @@ before restarting the timer or running an agent, because the new executable expe
 After a rollback that committed, leave the agent state as you prepared it for the target: for a shared-layout
 target, do not run plain `migrate-agents`. Before a rollback, stop the timer
 (`systemctl --user stop pr-autopilot.timer`), wait for any
-active tick to finish (`systemctl --user is-active pr-autopilot.service` must say `inactive`) and for any
+active tick to finish (`systemctl --user is-active pr-autopilot.service` must say `inactive`, or `failed` after a crashed tick) and for any
 `selftest`, login or other sandbox command you started by hand, make sure
 `state/unpushed` and `state/prs-pending` have no saved `*.json` (an older executable cannot scan the newer Kilo secret history, so
 let the bot replay them first, or move them aside only if you accept losing that saved work), and run

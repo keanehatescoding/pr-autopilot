@@ -65,7 +65,7 @@ if [[ $mode == rollback ]]; then
   flock -n 9 || die "a tick or another sandbox run holds state/lock (a tick is running); try again after it"
   idle || exit 1
   if [[ -n $(find state/unpushed -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]]; then
-    die "saved work is waiting in state/unpushed; let the bot replay it (or move it aside) before rolling back: an older executable cannot read the newer kilo secret history"
+    die "saved work is waiting in state/unpushed; let the bot replay it (new-PR work waits for a free work slot), or move it aside, before rolling back: an older executable cannot read the newer kilo secret history"
   fi
   # a pushed branch with no PR yet: its saved title and body are not published, and must not be by an older scanner
   if [[ -n $(find state/prs-pending -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]]; then

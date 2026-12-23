@@ -1346,6 +1346,30 @@ orphan() ( st=$(mktemp -d); STATE=$st; mkdir -p "$st/unpushed"; echo '{"repo":"x
   DRY_RUN=0; replay_unpushed; echo "$a $([[ -f $st/unpushed/stale/x.json && ! -e $st/unpushed/x.json ]] && echo shelved || echo stuck)"
   rm -rf "$st" )
 eq "replay: a record whose patch is gone is shelved (not in a dry run)" "kept shelved" "$(orphan)"
+# saved work ages out, and saved fixes are still finished, when no work slot is free
+fixonly() ( st=$(mktemp -d); STATE=$st; mkdir -p "$st/unpushed"; notify() { :; }; log() { :; }; DRY_RUN=0
+  mk() { echo "{\"repo\":\"r\",\"kind\":\"$2\"}" > "$st/unpushed/$1.json"; : > "$st/unpushed/$1.patch"; }
+  mk new discovery; mk fix fix; mk old discovery; touch -d '30 days ago' "$st/unpushed/old.json"
+  replay_fix() { echo "fix:${1##*/}"; rm "$1" "$2"; return 0; }; prep_worktree() { echo prepared; return 1; }
+  replay_unpushed fix; replay_unpushed fix; echo "$(ls "$st/unpushed/"*.json | wc -l) $(ls "$st/unpushed/stale/"*.json | wc -l)"
+  rm -rf "$st" )
+eq "replay: with no free slot only fixes publish, and old work still expires" $'fix:fix.json\n1 1' "$(fixonly)"
+# a script or config swapped after it was loaded must not be used under the lock
+pair() ( st=$(mktemp -d); HERE=$st; SELF=$st/a.sh; : > "$SELF"; echo x=1 > "$st/config.sh"
+  SELF_ID=$(stat -L -c %d:%i "$SELF"); CONFIG_ID=$(config_id)
+  pair_unchanged && a=same || a=changed
+  echo x=2 > "$st/c"; mv "$st/c" "$st/config.sh"; pair_unchanged && b=same || b=changed
+  CONFIG_ID=$(config_id); : > "$st/n"; mv "$st/n" "$SELF"; pair_unchanged && c=same || c=changed
+  echo "$a $b $c"; rm -rf "$st" )
+eq "lock: a swapped script or config is noticed" "same changed changed" "$(pair)"
+# end to end: a command that loaded the old files and reaches the lock after a swap refuses to run
+late() ( st=$(mktemp -d); cp "$SRC" "$st/autopilot.sh"; cp "$W/config.sh" "$st/config.sh"
+  sed -i 's/^lock_cli() {.*/&\n  [[ -z ${SWAP:-} ]] || { cp "$HERE\/$SWAP" "$HERE\/n" \&\& mv "$HERE\/n" "$HERE\/$SWAP"; }/' "$st/autopilot.sh"
+  for f in autopilot.sh config.sh; do SWAP=$f bash "$st/autopilot.sh" migrate-agents 2>&1 | grep -c 'changed while'; done
+  bash "$st/autopilot.sh" migrate-agents 2>&1 | grep -c '^migrated'
+  : > "$st/PAUSE"; bash "$st/autopilot.sh" learn-hosts 2>&1 | grep -c 'PAUSE file present'
+  rm -rf "$st" )
+eq "cli: a swapped pair is refused, and PAUSE stops learn-hosts" $'1\n1\n1\n1' "$(late)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
