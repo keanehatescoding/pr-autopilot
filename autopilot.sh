@@ -1030,11 +1030,12 @@ claude_cfg_copy() { # make one fresh writable copy of the template and print its
   local b d
   [[ -d $CLAUDE_CFG_TEMPLATE ]] || return 1
   b=$(claude_cfg_base) || return 1
+  sweep_claude_cfg "$b"
   # Include this shell's PID: $$ stays the same inside command substitutions, so the parent's
   # EXIT cleanup can find a copy whose registering subshell was killed before its own cleanup.
   d=$(mktemp -d "$b/pr-autopilot-claude-$UID.$$.XXXXXX") || return 1
   if ! cp -a "$CLAUDE_CFG_TEMPLATE/." "$d/"; then rm -rf -- "$d"; return 1; fi
-  sweep_claude_cfg "$b"
+  touch -- "$d"   # cp -a gave it the template's mtime; another run's sweep goes by age
   printf '%s\n' "$d"
 }
 claude_cfg_new() { # for sandbox_for: a per-run copy, cleaned by the next one or at exit
@@ -1711,6 +1712,11 @@ push_wt() {
     return 2
   fi
   local signed=0; sign_new && signed=1
+  # <record> (optional): note the commit about to be pushed (applying and signing change its id), so a
+  # run killed right after the push recognises the tip as its own. Its age, and so its mtime, is kept.
+  if [[ -n ${4:-} ]]; then
+    jq -c --arg c "$(git -C "$WT_DIR" rev-parse HEAD)" '.commit=$c' "$4" > "$4.tmp" && touch -r "$4" "$4.tmp" && mv "$4.tmp" "$4"
+  fi
   # <expected tip> (optional): push only if the branch is still exactly there. A lease alone would also
   # allow a non-fast-forward, so it is used only when HEAD descends from that tip.
   [[ -n ${3:-} ]] && lease=("--force-with-lease=refs/heads/$2:$3")
@@ -2830,18 +2836,24 @@ shelve_unpushed() {
 # replay_fix <record> <patch> <sidecar>: finish a saved fix (see fix_pr). The PR must still be the
 # bot's, and the branch must be where the fix left it: if it moved, shelf it; never rebase it.
 # 0 = it did work (or backed off), 1 = nothing happened.
-replay_fix() {
-  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot
-  repo=$(jq -r .repo <<<"$out"); n=$(jq -r .n <<<"$out"); branch=$(jq -r .branch <<<"$out")
-  head=$(jq -r .head <<<"$out"); commit=$(jq -r .commit <<<"$out")
-  # a failed lookup is not a verdict on the PR: keep the work and try again in 6h
-  info=$(gh pr view "$n" -R "$OWNER/$repo" --json state,labels 2>/dev/null) || { touch "${j%.json}.tried"; return 0; }
+# replay_fix_allowed (uses replay_fix's variables): 0 the PR may still be written to; 1 it may not (the
+# record is shelved); 2 couldn't ask, which is not a verdict on the PR: keep the work and try again in 6h.
+replay_fix_allowed() {
+  info=$(gh pr view "$n" -R "$OWNER/$repo" --json state,labels 2>/dev/null) || { touch "${j%.json}.tried"; return 2; }
   state=$(jq -r .state <<<"$info"); labels=$(jq -r '[.labels[].name] | join(",")' <<<"$info")
   if [[ $state != OPEN ]]; then shelve_unpushed "$j" "$p" "$repo" "the PR is $state"; return 1; fi
   if [[ ,$labels, != *",$LABEL,"* ]]; then shelve_unpushed "$j" "$p" "$repo" "the PR lost its $LABEL label"; return 1; fi
   if [[ ,$labels, == *",$LABEL-needs-human,"* || ,$labels, == *",$LABEL-stuck,"* ]]; then
     shelve_unpushed "$j" "$p" "$repo" "the PR is parked ($labels)"; return 1
   fi
+  return 0
+}
+replay_fix() {
+  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot
+  repo=$(jq -r .repo <<<"$out"); n=$(jq -r .n <<<"$out"); branch=$(jq -r .branch <<<"$out")
+  head=$(jq -r .head <<<"$out"); commit=$(jq -r .commit <<<"$out")
+  replay_fix_allowed; rc=$?
+  (( rc == 0 )) || return $(( rc == 1 ))
   log "finishing the saved fix for $repo#$n"
   ENGINE=$(jq -r '.engine // "unknown:unknown"' <<<"$out"); set_attribution
   [[ $DRY_RUN == 1 ]] && { log "  DRY-RUN: would apply $(basename "$p") and finish the fix"; return 0; }
@@ -2866,7 +2878,9 @@ replay_fix() {
     bad=$(protected_touched "$WT_DIR" "$prot")
     [[ -n $bad ]] && { shelve_unpushed "$j" "$p" "$repo" "it touches protected paths ($(tr '\n' ' ' <<<"$bad"))"; return 1; }
     ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD")
-    push_wt "$repo" "$branch" "$rh"; rc=$?
+    replay_fix_allowed; rc=$?   # applying took a while: the owner may have parked or closed it since
+    (( rc == 0 )) || return $(( rc == 1 ))
+    push_wt "$repo" "$branch" "$rh" "$j"; rc=$?
     if (( rc == 1 )); then   # still can't push: keep the original pair, drop push_wt's new copy
       [[ -n $UNPUSHED ]] && rm -f "$UNPUSHED"; touch "${j%.json}.tried"; return 0
     fi

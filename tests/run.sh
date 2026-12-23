@@ -1375,12 +1375,17 @@ late() ( st=$(mktemp -d); cp "$SRC" "$st/autopilot.sh"; cp "$W/config.sh" "$st/c
   : > "$st/PAUSE"; bash "$st/autopilot.sh" learn-hosts 2>&1 | grep -c 'PAUSE file present'
   rm -rf "$st" )
 eq "cli: a swapped pair is refused, and PAUSE stops learn-hosts" $'1\n1\n1\n1' "$(late)"
+# an old template must not make the new copy look stale to the sweep
+agedcfg() ( st=$(mktemp -d); CLAUDE_CFG_TMPFS=; XDG_RUNTIME_DIR=$st; CLAUDE_CFG_TEMPLATE=$st/t; mkdir -p "$st/t"
+  echo '{}' > "$st/t/.claude.json"; touch -d '3 days ago' "$st/t"; unset CLAUDE_CFG_KEEP_MIN
+  a=$(claude_cfg_copy); b=$(claude_cfg_copy); [[ -d $a && -d $b ]] && echo kept || echo swept; rm -rf "$st" )
+eq "claude config: a copy of an old template survives this and the next sweep" "kept" "$(agedcfg)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
-  # stuck protected unicode secret pushfail rewound recover recover-replied base-merge base-merge-bad
+  # stuck protected unicode secret pushfail rewound parked-late killed recover recover-replied base-merge base-merge-bad
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1450,7 +1455,16 @@ if declare -F replay_fix >/dev/null; then
       esac; }
     # the branch changes after it was checked, just before the push
     [[ $mode == rewound ]] && sign_new() { git --git-dir "$remote" update-ref -d refs/heads/side; return 1; }
+    # parked while the patch was being applied
+    [[ $mode == parked-late ]] && protected_touched() {
+      jq -n '{state:"OPEN",labels:[{name:"autopilot"},{name:"autopilot-needs-human"}]}' > "$root/pr.json"; }
     before=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
+    if [[ $mode == killed ]]; then   # dies right after the push; the replayed commit has a new id
+      prep_worktree() { WT_DIR=$root/wt; REMOTE=origin   # like the real one: fetch, then start from the branch tip
+        git -C "$WT_DIR" fetch -q origin && git -C "$WT_DIR" checkout -q --detach origin/side; }
+      export GIT_COMMITTER_DATE="@2000000000 +0000"
+      ( finish_fix() { exit 0; }; replay_unpushed >/dev/null 2>&1 )
+    fi
     replay_unpushed >/dev/null 2>&1
     after=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
     printf 'waiting=%s patches=%s done=%s stale=%s blocked=%s tried=%s pushed=%s grades=%s actions=%s\n' \
@@ -1464,6 +1478,10 @@ if declare -F replay_fix >/dev/null; then
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr ok)"
   eq "fix replay: a branch changed after the check is not written, and the work is kept" \
      "waiting=1 patches=1 done=0 stale=0 blocked=0 tried=yes pushed=no grades=0 actions=" "$(fr rewound)"
+  eq "fix replay: a PR parked while the patch applied is not written to" \
+     "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr parked-late)"
+  eq "fix replay: a run killed right after its push is finished, not shelved" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr killed)"
   eq "fix replay: a moved branch is shelved with a notification" \
      "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr moved)"
   for m in closed merged needs-human stuck; do

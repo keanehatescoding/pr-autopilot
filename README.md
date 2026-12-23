@@ -51,6 +51,9 @@ can't commit, the bot commits them for it. Their session history lives in `state
 opencode/kilo config go straight to Claude. Any agent's commit touching `.github/workflows`, `CLAUDE.md`,
 `AGENTS.md`, `.claude/`, `.mcp.json` or opencode/kilo config is never pushed (`PROTECTED_PATHS`).
 Note: free models may let their provider log or train on the code they see (you chose: all repos).
+The bot does not record a checkout as trusted in that config, so do not count on a repo's own
+`permissions.allow` rules in `.claude/settings.json` applying: the bot's tool flags decide what a run may do.
+This is deliberate, since a PR can carry rules the bot did not write.
 
 **Dependencies:** before an agent runs, the bot installs the repo's dependencies inside the sandbox
 (`npm ci`, `pnpm`/`yarn`/`bun install`, `uv sync`, or `uv pip install -r requirements*.txt`), so agents can run
@@ -65,8 +68,8 @@ push is saved as a patch in `state/blocked/` (mode 600) and the PR gets `autopil
 that would carry such text are withheld too.
 The bot follows Kilo's own account store (`state/agents/kilo/data/kilo-uts`), so a token Kilo refreshes
 away is still treated as yours. `state/kilo-secret-history` keeps only Kilo grant-shaped values (its P-256
-private key or a `kilo_` refresh token), and adds new ones only after Kilo's service accepts the active
-credential from an isolated copy of the store: values an agent writes there without that proof never
+private key or a `kilo_` refresh token), and adds new ones only after `kilo models`, run on the active
+credential from an isolated copy of the store, succeeds: values that fail that check never
 enter the permanent history, and old non-grant junk in it is pruned automatically. If a post is still
 blocked by a stale token and it plainly isn't one, inspect the history without sharing it, remove that
 line and the `.cred` record holding it under `state/agents/kilo/data/`, and keep the other lines, which
