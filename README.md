@@ -95,7 +95,9 @@ ntfy app. The topic is stored in `state/ntfy-topic`, outside the repo, because a
     ./autopilot.sh usage               # read plan usage now
     DRY_RUN=1 ./autopilot.sh tick      # show decisions, change nothing
     ./autopilot.sh selftest            # run each free agent in a throwaway repo; checks the sandbox holds (incl. a canary file outside it)
-    ./autopilot.sh learn-hosts         # learn each agent's egress hosts behind a logging proxy; merge the reviewed
+    ./autopilot.sh learn-hosts         # learn egress hosts behind a logging proxy. It runs the agents in FREE_AGENTS
+                                       # (by default only opencode and kilo; add an agy: or vibe: entry to learn
+                                       # theirs) and probes claude if its token is saved. Merge the reviewed
                                        # hosts into the existing config.sh arrays (keep required ones, e.g. agy's
                                        # oauth2.googleapis.com refresh host), never replace them with observations alone
     ./autopilot.sh notify-test         # send a test notification
@@ -125,12 +127,15 @@ any staged config), and only then restart the timer. A rollback that is interrup
 also leaves a `PAUSE` file behind: running the same rollback again finishes it and removes the file; if you
 restore the pair by hand instead, remove `PAUSE` yourself. If it fails after the commit
 (for example while creating the fixN tag), the new executable and config are already installed as a pair:
-check `git log -1`, keep them together (do not restore only the old config), or roll back to the previous
-`fixN` tag. If you keep the new pair, run `./autopilot.sh migrate-agents` before restarting the timer or
-running an agent: the new executable expects the per-agent layout. Before a rollback, stop the timer
+check `git log -1` and keep them together (do not restore only the old config). After an upgrade you can keep
+the new pair or roll back to the previous `fixN` tag; if you keep it, run `./autopilot.sh migrate-agents`
+before restarting the timer or running an agent, because the new executable expects the per-agent layout.
+After a rollback that committed, leave the agent state as you prepared it for the target: for a shared-layout
+target, do not run plain `migrate-agents`. Before a rollback, stop the timer
 (`systemctl --user stop pr-autopilot.timer`), wait for any
-active tick to finish (`systemctl --user is-active pr-autopilot.service` must say `inactive`), make sure
-`state/unpushed` has no saved `*.json` (an older executable cannot scan the newer Kilo secret history, so
+active tick to finish (`systemctl --user is-active pr-autopilot.service` must say `inactive`) and for any
+`selftest`, login or other sandbox command you started by hand, make sure
+`state/unpushed` and `state/prs-pending` have no saved `*.json` (an older executable cannot scan the newer Kilo secret history, so
 let the bot replay them first, or move them aside only if you accept losing that saved work), and run
 `./autopilot.sh migrate-agents`: it recovers any interrupted agent reset (for example Vibe's key left in
 `.keep`), so an older executable can see the live login. If the rollback target uses the older shared agent

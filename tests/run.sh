@@ -1340,6 +1340,13 @@ if declare -F replay_unpushed >/dev/null; then
     replay_unpushed; echo "unpushed=$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l) stale=$(ls "$STATE/unpushed/stale"/*.patch 2>/dev/null | wc -l)" )
   eq "replay: a patch touching .github/actions is shelved" "unpushed=0 stale=1" "$(rp)"
 else FAILS+=("item4: replay_unpushed missing"); fi
+orphan() ( st=$(mktemp -d); STATE=$st; mkdir -p "$st/unpushed"; echo '{"repo":"x"}' > "$st/unpushed/x.json"
+  notify() { :; }; log() { :; }
+  DRY_RUN=1; replay_unpushed; a=$([[ -f $st/unpushed/x.json ]] && echo kept || echo moved)
+  DRY_RUN=0; replay_unpushed; echo "$a $([[ -f $st/unpushed/stale/x.json && ! -e $st/unpushed/x.json ]] && echo shelved || echo stuck)"
+  rm -rf "$st" )
+eq "replay: a record whose patch is gone is shelved (not in a dry run)" "kept shelved" "$(orphan)"
+has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real

@@ -2730,7 +2730,14 @@ replay_unpushed() {
   shelve() { shelve_unpushed "$j" "$p" "$repo" "$1"; }   # <why>: keep the files for the owner
   while read -r j; do
     [[ -n $j ]] || continue
-    p=${j%.json}.patch; [[ -f $p ]] || continue
+    p=${j%.json}.patch
+    if [[ ! -f $p ]]; then   # nothing left to replay, and left here it would block every rollback
+      [[ $DRY_RUN == 1 ]] && continue
+      mkdir -p "$STATE/unpushed/stale"; mv -f "$j" "$STATE/unpushed/stale/"; rm -f "${j%.json}.tried"
+      log "  not replaying $(basename "$j"): its patch is missing (moved to state/unpushed/stale)"
+      notify normal "pr-autopilot: saved work not published" "The patch for $(basename "$j") is missing. The record is in $STATE/unpushed/stale/" "orphan $(basename "$j")"
+      continue
+    fi
     out=$(cat "$j"); repo=$(jq -r .repo <<<"$out"); kind=$(jq -r '.kind // "discovery"' <<<"$out")
     [[ -n $(find "${j%.json}.tried" -mmin -360 2>/dev/null) ]] && continue   # its push failed <6h ago
     if [[ -n $(find "$j" -mmin +$((REPLAY_DAYS * 1440))) ]]; then
@@ -4042,7 +4049,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
   signing-key) signing_key ;;   # make (once) and show the bot's commit signing key
   cleanup) rm -f "$STATE/housekeep"; housekeeping; echo "done (see $(log_file))" ;;   # run the daily disk cleanup now
   mwg-dismiss) shift; mwg_dismiss_cli "$@" ;;   # mwg-dismiss <repo> <file> <ruleId> [guideId] [reason]; writes $MWG_DISMISSED
-  migrate-agents) shift; migrate_agents "$@" ;;   # move the old shared agent dirs to/from the per-agent layout (--revert)
+  migrate-agents) shift; lock_cli; migrate_agents "$@" ;;   # move the old shared agent dirs to/from the per-agent layout (--revert)
   notify-test) notify normal "pr-autopilot: test notification" "Notifications work. $(date '+%F %T')" "test-$(date +%s)" ;;
   *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|learn-hosts|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key|mwg-dismiss|migrate-agents]"; exit 2 ;;
 esac

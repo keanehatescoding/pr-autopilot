@@ -72,11 +72,13 @@ out=$(inst --rollback fix1 msg)
 has "rollback: staged config edit refused" "config.sh has staged changes that aren't committed and don't match fix1" "$out"
 eq  "rollback: staged config edit not installed" v2 "$(./autopilot.sh)"
 eq  "rollback: staged config edit kept" "X=2" "$(cat config.sh)"
+eq  "rollback: staged config edit still staged" "X=custom" "$(git show :config.sh)"
 git reset -q HEAD -- config.sh; git restore --source=HEAD --worktree config.sh
 echo '# staged custom' >> autopilot.sh; git add autopilot.sh; git restore --source=HEAD --worktree autopilot.sh
 out=$(inst --rollback fix1 msg)
 has "rollback: staged script edit refused" "autopilot.sh has staged changes that aren't committed and don't match fix1" "$out"
 eq  "rollback: staged script edit not installed" v2 "$(./autopilot.sh)"
+has "rollback: staged script edit still staged" "# staged custom" "$(git show :autopilot.sh)"
 git reset -q HEAD -- autopilot.sh; git restore --source=HEAD --worktree autopilot.sh
 out=$(FAKE_TESTS=fail inst --rollback fix1)        # rollbacks skip the tests
 eq  "rollback: v1 is live again"     v1 "$(./autopilot.sh)"
@@ -109,6 +111,18 @@ out=$(inst --rollback fix1)
 has "rollback: queued saved work refused" "saved work is waiting in state/unpushed" "$out"
 eq  "rollback: queued saved work not installed" fix5 "$(git describe --match 'fix[0-9]*')"
 rm -rf state/unpushed
+mkdir -p state/prs-pending; echo '{}' > state/prs-pending/wait.json
+out=$(inst --rollback fix1 msg)
+has "rollback: pending PR text refused" "PR text is waiting in state/prs-pending" "$out"
+eq  "rollback: pending PR text not installed" fix5 "$(git describe --match 'fix[0-9]*')"
+rm -rf state/prs-pending
+for flag in assume-unchanged skip-worktree; do
+  git update-index --$flag config.sh
+  out=$(inst --rollback fix2 msg)
+  has "rollback: $flag target refused" "marked assume-unchanged or skip-worktree" "$out"
+  eq  "rollback: $flag target, script untouched" v1 "$(./autopilot.sh)"
+  git update-index --no-$flag config.sh
+done
 exec 8>state/lock; flock -n 8
 out=$(inst --rollback fix1 msg)
 has "rollback: held tick lock refused" "holds state/lock" "$out"
@@ -135,6 +149,7 @@ echo '# staged custom' >> autopilot.sh; git add autopilot.sh; git restore --sour
 out=$(inst c/fix6.sh msg)
 has "install: staged target edit refused" "autopilot.sh has staged changes that aren't committed" "$out"
 eq  "install: staged target edit not installed" fix5 "$(git describe --match 'fix[0-9]*')"
+has "install: staged target edit still staged" "# staged custom" "$(git show :autopilot.sh)"
 git reset -q HEAD -- autopilot.sh; git restore --source=HEAD --worktree autopilot.sh
 # if replacing config.sh fails, both files come back from the pre-rollback backups
 echo 'X=2' > config.sh; git add config.sh

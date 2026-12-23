@@ -42,6 +42,11 @@ case "${1:-}" in
 esac
 
 [[ $(git rev-parse --show-toplevel 2>/dev/null) == "$HERE" ]] || die "$HERE is not the top of a git repo"
+# git skips a flagged file in diffs or in the commit, so an install would leave HEAD without it
+for p in autopilot.sh config.sh; do
+  [[ $(git ls-files -v -- "$p") != [a-zS]* ]] ||
+    die "$p is marked assume-unchanged or skip-worktree; clear it (git update-index --no-assume-unchanged --no-skip-worktree $p) first"
+done
 next=$(( $(git tag -l 'fix[0-9]*' | sed 's/^fix//' | /usr/bin/grep -E '^[0-9]+$' | sort -n | tail -1 || true) + 1 ))
 [[ $next -gt 1 ]] || die "no fixN tags yet; tag the current install first (git tag -a fixN -m ...)"
 tag=fix$next
@@ -61,6 +66,10 @@ if [[ $mode == rollback ]]; then
   idle || exit 1
   if [[ -n $(find state/unpushed -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]]; then
     die "saved work is waiting in state/unpushed; let the bot replay it (or move it aside) before rolling back: an older executable cannot read the newer kilo secret history"
+  fi
+  # a pushed branch with no PR yet: its saved title and body are not published, and must not be by an older scanner
+  if [[ -n $(find state/prs-pending -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]]; then
+    die "PR text is waiting in state/prs-pending; let the bot open those PRs (or move the records aside) before rolling back: an older executable cannot read the newer kilo secret history"
   fi
   cand=autopilot.sh.new
   git show "$rollback:autopilot.sh" > "$cand"
