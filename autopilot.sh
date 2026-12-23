@@ -2585,7 +2585,9 @@ finish_fix() {
 _(pr-autopilot)_"
       if (( recover )); then
         thread_replied "$tid" "$reply"; tr=$?
-        (( tr == 1 )) || { post=0; log "  not replying to thread $tid again ($( (( tr == 0 )) && echo 'the reply is there' || echo "couldn't check" ))"; }
+        # couldn't check: neither post (it may be a duplicate) nor resolve (it may be unanswered)
+        (( tr == 2 )) && { log "  leaving thread $tid open: couldn't check whether the reply is there"; continue; }
+        (( tr == 0 )) && { post=0; log "  not replying to thread $tid again (the reply is there)"; }
       fi
       if (( post )); then
         safe_text "thread reply" "$repo#$n" "$reason" || continue
@@ -3425,7 +3427,7 @@ agy_models() {
 # list_free_models: every free agent:model the installed CLIs offer, minus FREE_SKIP (cached a day)
 list_free_models() {
   local f="$STATE/models.txt" new added="" s
-  if [[ -z ${MODELS_CACHED_ONLY:-} ]] && [[ ! -s $f || -z $(find "$f" -mmin -1440 2>/dev/null) ]]; then
+  if [[ -z ${MODELS_CACHED_ONLY:-} && ! -e $HERE/PAUSE ]] && [[ ! -s $f || -z $(find "$f" -mmin -1440 2>/dev/null) ]]; then
     new=$( { command -v opencode >/dev/null && timeout 60 opencode models 2>/dev/null | $GREP -E -- '-free$' | sed 's/^/opencode:/'
              command -v kilo >/dev/null && timeout 60 kilo models 2>/dev/null | $GREP -E '(:|/)free$' | sed 's/^/kilo:/'
              agy_models
@@ -4204,7 +4206,8 @@ model_refresh() {
   local MODELS_CACHED_ONLY=1; "$@"
 }
 main() {
-trap 'cleanup_claude_cfg; kilo_secret_pending_cleanup' EXIT
+# only the lock holder may drop pending values: they belong to whatever run holds it
+trap 'cleanup_claude_cfg; [[ -z ${TICK_LOCKED:-} ]] || kilo_secret_pending_cleanup' EXIT
 case "${1:-tick}" in
   tick)   tick ;;
   usage)  lock_cli; probe_usage | jq . ;;

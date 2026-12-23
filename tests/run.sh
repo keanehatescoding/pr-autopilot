@@ -1393,6 +1393,29 @@ late() ( st=$(mktemp -d); cp "$SRC" "$st/autopilot.sh"; cp "$W/config.sh" "$st/c
   bash "$st/autopilot.sh" models 2>&1 | grep -c 'PAUSE file present'
   rm -rf "$st" )
 eq "cli: a swapped pair is refused, and PAUSE stops learn-hosts and models" $'1\n1\n1\n1\n1' "$(late)"
+# a command without the lock must not drop the running tick's unverified credentials
+keeppend() ( st=$(mktemp -d); mkdir "$st/state"; cp "$SRC" "$st/autopilot.sh"; cp "$W/config.sh" "$st/config.sh"
+  unset TICK_LOCKED; exec 9>"$st/state/lock"; flock -n 9
+  for c in version tick; do : > "$st/state/kilo-secret-pending"; STATE=$st/state bash "$st/autopilot.sh" $c >/dev/null 2>&1 9>&-
+    [[ -e $st/state/kilo-secret-pending ]] && printf 'kept ' || printf 'lost '; done
+  rm -rf "$st" )
+eq "secrets: only the lock holder drops pending kilo values" "kept kept " "$(keeppend)"
+# recovery: resolve a declined thread only when its reply is known to be there, or was just posted
+ff() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=origin OWNER=o LABEL=autopilot
+  eval "$(sed -n '/^finish_fix() {/,/^}/p' "$SRC")"
+  log() { :; }; record_push() { :; }; safe_text() { :; }; git() { :; }; thread_replied() { return $want; }
+  gh() { case "$*" in *addPullRequestReviewThreadReply*) printf 'reply ';; *resolveReviewThread*) printf 'resolve ';; esac >> "$st/acts"; }
+  for want in 0 1 2; do : > "$st/acts"
+    finish_fix r 1 b '{"threads":[{"id":"t1"}]}' '{"declined":[{"thread_id":"t1","reason":"no"}]}' 0 1
+    printf '[%s]' "$(cat "$st/acts")"; done
+  rm -rf "$st" )
+eq "fix replay: an unknown reply state leaves the thread open" "[resolve ][reply resolve ][]" "$(ff)"
+# PAUSE: status and doctor must not list models (listing agy's starts its sandbox)
+pm() ( st=$(mktemp -d); STATE=$st; HERE=$st; FREE_SKIP=(); unset MODELS_CACHED_ONLY; : > "$st/PAUSE"; echo kilo:x:free > "$st/models.txt"
+  touch -d '3 days ago' "$st/models.txt"; eval "$(sed -n '/^list_free_models() {/,/^}/p' "$SRC")"
+  agy_models() { echo started >> "$st/started"; }; timeout() { echo started >> "$st/started"; }
+  list_free_models; [[ -e $st/started ]] && echo started; rm -rf "$st" )
+eq "cli: PAUSE leaves model listing on the cache" "kilo:x:free" "$(pm)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
@@ -2227,7 +2250,7 @@ r6_egress_pid_reuse() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; mkdir -p "$st/e
   echo "$a $b"; rm -rf "$st" )
 eq "r6: egress restart does not signal PIDs reused from its pid files" "alive alive" "$(r6_egress_pid_reuse)"
 
-has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg; kilo_secret_pending_cleanup' EXIT" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
+has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg;" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
