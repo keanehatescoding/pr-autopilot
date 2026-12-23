@@ -121,7 +121,9 @@ new Vibe directory, after which the old key cannot be moved automatically). If i
 commit (or is interrupted while replacing the files), inspect both `autopilot.sh` (compare with
 `state/autopilot.sh.bakN`) and `config.sh` (compare with `HEAD`; a rollback also backs up the pre-rollback
 config as `state/config.sh.bakN`), restore both to one consistent pre-install state (and unstage/restore
-any staged config), and only then restart the timer. If it fails after the commit
+any staged config), and only then restart the timer. A rollback that is interrupted
+also leaves a `PAUSE` file behind: running the same rollback again finishes it and removes the file; if you
+restore the pair by hand instead, remove `PAUSE` yourself. If it fails after the commit
 (for example while creating the fixN tag), the new executable and config are already installed as a pair:
 check `git log -1`, keep them together (do not restore only the old config), or roll back to the previous
 `fixN` tag. If you keep the new pair, run `./autopilot.sh migrate-agents` before restarting the timer or

@@ -156,27 +156,35 @@ known_secrets() { # one per line; never logged
     [[ -f $NTFY_AUTH_FILE ]] && sed -nE 's/^[Aa]uthorization:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+//p' "$NTFY_AUTH_FILE" 2>/dev/null; echo
     # the bot's own Mistral key: sandboxed agents can read it, and it has no prefix SECRET_RE knows.
     # A reset can move the live .env into .keep/.keep.stale-* while a saved reply still depends on
-    # the key being known, so read every copy.
+    # the key being known, so read every copy. A copy contributes only a key-shaped MISTRAL_API_KEY:
+    # the agent can write anything into that file, and a copy outlives any fix to the live one.
+    local only
     for f in "$AGENT_ROOT/vibe/home/.vibe/.env" "$AGENT_ROOT"/vibe/.keep*/.vibe/.env; do
       [[ -f $f ]] || continue
+      only=; [[ $f == "$AGENT_ROOT"/vibe/.keep* ]] && only=MISTRAL_API_KEY
       if command -v python3 >/dev/null; then
         python3 -c '
-import sys
+import re, sys
+only = sys.argv[2]
 for raw in open(sys.argv[1], errors="replace"):
     line = raw.strip()
     if not line or line.startswith("#") or "=" not in line:
         continue
     if line.startswith("export "):
         line = line[7:].lstrip()
-    _, val = line.split("=", 1)
+    name, val = line.split("=", 1)
+    if only and name.strip() != only:
+        continue
     val = val.strip()
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ("\"", "\x27"):
         val = val[1:-1]
     elif "#" in val:
         val = val.split("#", 1)[0].rstrip()
-    if val:
+    if val and (not only or re.fullmatch(r"[A-Za-z0-9_-]{12,96}", val)):
         print(val)
-' "$f" 2>/dev/null
+' "$f" "$only" 2>/dev/null
+      elif [[ -n $only ]]; then
+        sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$only[[:space:]]*=[[:space:]]*[\"']?([A-Za-z0-9_-]{12,96})[\"']?[[:space:]]*(#.*)?\r?$/\2/p" "$f"
       else
         sed -nE "s/^[A-Za-z_]+=[\"']?([^\"']*)[\"']?\r?$/\1/p" "$f"
       fi
@@ -733,11 +741,29 @@ egress_pid_matches() { # <pid> <marker>: true when the PID is alive and its comm
   cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
   [[ -n $cmd && $cmd == *"$marker"* ]]
 }
+egress_listener_owned() { # <pid> <port>: every listener that would take a 127.0.0.1:<port> connect is <pid>'s
+  local pid=$1 hex inode found=1
+  hex=$(printf '%04X' "$2")
+  while read -r inode; do
+    [[ -n $(find "/proc/$pid/fd" -maxdepth 1 -lname "socket:\[$inode\]" -print -quit 2>/dev/null) ]] || return 1
+    found=0
+  done < <(awk -v p=":$hex" '$4 == "0A" && ($2 == "0100007F" p || $2 == "00000000" p) { print $10 }' /proc/net/tcp)
+  return $found
+}
+egress_policy() { echo "$2"; cat "$1/tinyproxy.conf" "$1/allow.txt" 2>/dev/null; } # <dir> <pid>: what that daemon loaded
+# egress_ready <dir> <port>: the port belongs to our own tinyproxy, started with the current filter.
+# An open port proves neither: another listener, or an old daemon, would enforce another policy.
+egress_ready() {
+  local pid; pid=$(cat "$1/tinyproxy.pid" 2>/dev/null)
+  egress_pid_matches "$pid" "$1/tinyproxy.conf" && egress_listener_owned "$pid" "$2" &&
+    cmp -s <(egress_policy "$1" "$pid") "$1/active"
+}
 egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restarts a host proxy and its socket in <dir>; returns 1 when they don't come up
   local dir=$1 port=$2 i pid old; shift 2
   egress_filter "$dir" "$@"
-  if ! cmp -s "$dir/allow.new" "$dir/allow.txt" 2>/dev/null || ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+  if ! cmp -s "$dir/allow.new" "$dir/allow.txt" 2>/dev/null || ! egress_ready "$dir" "$port"; then
     mv "$dir/allow.new" "$dir/allow.txt"
+    rm -f "$dir/active"
     old=$(cat "$dir/tinyproxy.pid" 2>/dev/null)
     if egress_pid_matches "$old" "$dir/tinyproxy.conf"; then
       kill "$old" 2>/dev/null || true
@@ -751,9 +777,23 @@ egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restar
     printf '%s\n' "Port $port" "Listen 127.0.0.1" "Allow 127.0.0.1" "Timeout 60" "MaxClients 20" "PidFile \"$dir/tinyproxy.pid\"" \
       "LogFile \"$dir/tinyproxy.log\"" "FilterDefaultDeny Yes" "Filter \"$dir/allow.txt\"" "FilterExtended Yes" \
       "ConnectPort 443" > "$dir/tinyproxy.conf"
+    rm -f "$dir/tinyproxy.pid"   # so only the daemon launched here can be recorded as active
     tinyproxy -c "$dir/tinyproxy.conf" </dev/null 8>&- 9>&- >>"$LOG" 2>&1
-    for i in $(seq 40); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.05; done
+    for i in $(seq 40); do
+      pid=$(cat "$dir/tinyproxy.pid" 2>/dev/null)
+      if egress_pid_matches "$pid" "$dir/tinyproxy.conf" && egress_listener_owned "$pid" "$port"; then
+        egress_policy "$dir" "$pid" > "$dir/active"; break
+      fi
+      sleep 0.05
+    done
   else rm -f "$dir/allow.new"; fi
+  if ! egress_ready "$dir" "$port"; then
+    pid=$(cat "$dir/socat.pid" 2>/dev/null)   # never leave a bridge to someone else's listener
+    if egress_pid_matches "$pid" "$dir/proxy.sock"; then kill "$pid" 2>/dev/null; fi
+    rm -f "$dir/proxy.sock"
+    log "  the host egress proxy on port $port did not start, or something else holds the port (see $LOG); sandboxed commands that need it can't run until it does"
+    return 1
+  fi
   pid=$(cat "$dir/socat.pid" 2>/dev/null)
   if [[ -z $pid ]] || ! egress_pid_matches "$pid" "$dir/proxy.sock" || [[ ! -S $dir/proxy.sock ]]; then
     if egress_pid_matches "$pid" "$dir/proxy.sock"; then kill "$pid" 2>/dev/null; fi
@@ -762,8 +802,8 @@ egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restar
     echo $! > "$dir/socat.pid"
     for i in $(seq 40); do [[ -S $dir/proxy.sock ]] && break; sleep 0.05; done
   fi
-  (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && [[ -S $dir/proxy.sock ]] && return 0
-  log "  the host egress proxy on port $port did not start (see $LOG); sandboxed commands that need it can't reach their hosts until it does"
+  [[ -S $dir/proxy.sock ]] && return 0
+  log "  the host egress socket for port $port did not start (see $LOG); sandboxed commands that need it can't reach their hosts until it does"
   return 1
 }
 agent_proxy_start() { # <agent> [learn]: start that agent's own filtered proxy; sets AGENT_PROXY_SOCK

@@ -14,8 +14,23 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); cd "$HERE"
 SVC=${PR_AUTOPILOT_SERVICE:-pr-autopilot.service}
 die() { echo "install: $*" >&2; exit 1; }
-tmpmsg= config_bak=
-trap 'rm -f "$HERE/autopilot.sh.new" "$HERE/config.sh.new" ${tmpmsg:+"$tmpmsg"}' EXIT   # never leave a half-made install behind
+tmpmsg= config_bak= swapping=
+# A rollback replaces two files, and no single rename covers both: it holds PAUSE (which every version
+# obeys) until they match a commit again, so even a killed rollback can't start agents on a mixed pair.
+PAUSE_MARK="install.sh: rollback unfinished"
+unpause_if_consistent() {
+  [[ -f PAUSE && $(head -n 1 PAUSE) == "$PAUSE_MARK"* ]] && git diff --quiet HEAD -- autopilot.sh config.sh && rm -f PAUSE
+  return 0
+}
+on_exit() {
+  trap '' INT TERM HUP   # a second signal must not cut the restore short
+  if [[ -n $swapping && $(git rev-parse HEAD) == "$swapping" ]]; then   # interrupted before the commit
+    restore; git reset -q HEAD -- autopilot.sh config.sh; unpause_if_consistent
+  fi
+  rm -f "$HERE/autopilot.sh.new" "$HERE/config.sh.new" ${tmpmsg:+"$tmpmsg"}   # never leave a half-made install behind
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM HUP
 usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 mode=install rollback= msg= cand=
@@ -98,6 +113,7 @@ if [[ $mode == rollback ]]; then
       die "config.sh has changes that aren't committed; commit or restore them first"
   fi
   if $script_same && $config_same && git diff --quiet HEAD -- autopilot.sh config.sh; then
+    unpause_if_consistent
     echo "install: already at $rollback; autopilot.sh and config.sh match"
     exit
   fi
@@ -134,6 +150,10 @@ restore() {
   [[ -n $config_bak ]] || return 0
   cp -p "$config_bak" config.sh.new && mv config.sh.new config.sh
 }
+if [[ $mode == rollback ]]; then
+  swapping=$(git rev-parse HEAD)
+  [[ -e PAUSE ]] || echo "$PAUSE_MARK (to $rollback); run it again to finish. Removed automatically." > PAUSE
+fi
 if [[ $mode != rollback ]] || ! $script_same; then
   [[ $cand -ef autopilot.sh.new ]] || cp "$cand" autopilot.sh.new
   if ! { chmod --reference=autopilot.sh autopilot.sh.new && mv autopilot.sh.new autopilot.sh; }; then   # atomic: a starting tick reads old or new, never half
@@ -154,10 +174,13 @@ git add autopilot.sh ${config_bak:+config.sh} || {
   restore; git reset -q HEAD -- autopilot.sh ${config_bak:+config.sh} 2>/dev/null
   die "couldn't stage the install; restored the previous files"; }
 if git diff --cached --quiet; then
+  unpause_if_consistent
   echo "install: already at $rollback; nothing to commit"
   exit
 fi
 git commit -q -F "$msg" 9>&- || { restore; git reset -q HEAD -- autopilot.sh ${config_bak:+config.sh}; die "commit failed; put $bak back"; }
+swapping=
+unpause_if_consistent
 if ! git tag -a "$tag" -m "$tag: installed $(date '+%F %T')$([[ $mode == rollback ]] && echo ", a rollback to $rollback"); previous version in $bak"; then
   echo "install: commit $(git rev-parse --short HEAD) succeeded, but creating tag $tag failed; autopilot.sh and config.sh from this commit are installed together." >&2
   echo "install: keep them together (do not restore only the old config) or run: $0 --rollback fix$((next - 1))" >&2

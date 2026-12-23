@@ -1092,6 +1092,19 @@ if declare -F agent_proxy_start >/dev/null && command -v tinyproxy >/dev/null &&
       sed -nE 's/.* ([0-9]{3}) .*/\1/p' <<<"$line"; }
     echo "peer=$(code peer.example) ip=$(code 1.2.3.4) github=$(code github.com)" )
   eq "egress: a peer's host, a raw IP and GitHub get 403, not 502" "peer=403 ip=403 github=403" "$(peer_refusal)"
+  # an open port is not readiness: another listener there must never be bridged into a sandbox
+  foreign() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; port=$(( 20000 + RANDOM % 20000 )); d=$st/egress/x
+    socat TCP-LISTEN:$port,bind=127.0.0.1,fork,reuseaddr /dev/null & f=$!
+    trap 'kill $f $(cat "$d"/*.pid 2>/dev/null) 2>/dev/null; rm -rf "$st"' EXIT
+    for _ in $(seq 40); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.05; done
+    egress_start "$d" "$port" '^a$' >/dev/null 2>&1; a="$? $([[ -S $d/proxy.sock ]] && echo sock || echo nosock)"
+    egress_start "$d" "$port" '^a$' >/dev/null 2>&1; a+=" $?"
+    kill $f; wait $f 2>/dev/null
+    egress_start "$d" "$port" '^a$' >/dev/null 2>&1; a+=" $? $([[ -S $d/proxy.sock ]] && echo sock || echo nosock)"
+    p=$(cat "$d/tinyproxy.pid"); rm "$d/active"   # a daemon with no record of its policy is replaced
+    egress_start "$d" "$port" '^a$' >/dev/null 2>&1; a+=" $? $([[ $(cat "$d/tinyproxy.pid") != "$p" ]] && echo new || echo same)"
+    echo "$a" )
+  eq "egress: a foreign listener is never taken for the agent's proxy" "1 nosock 1 0 sock 0 new" "$(foreign)"
 else echo "skip: proxy integration tests (tinyproxy or socat unavailable)"; fi
 # learn mode must never rewrite the filter of a proxy a real sandbox is using
 learn_iso() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; AGENT_PROXY_PORT_BASE=19100
@@ -1813,6 +1826,16 @@ ks_vibe() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
   eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
   known_secrets | grep -c VIBE-BACKUP-KEY-123; rm -rf "$st" )
 eq "secrets: a vibe key moved aside by a reset is still known" "1" "$(ks_vibe)"
+ks_vibe_extra() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
+  mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep.stale-1/.vibe"
+  printf '%s\n' 'export MISTRAL_API_KEY="archived-key-123456"' 'NOTE=unrelated-literal-text' \
+    'MISTRAL_API_KEY=https://example.com/docs' > "$AGENT_ROOT/vibe/.keep.stale-1/.vibe/.env"
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth; gh() { :; }
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  [[ $1 == sed ]] && command() { [[ "$*" == "-v python3" ]] && return 1; builtin command "$@"; }
+  known_secrets | tr '\n' ' '; rm -rf "$st" )
+eq "secrets: an archive contributes only the Mistral key" "archived-key-123456 " "$(ks_vibe_extra py)"
+eq "secrets: the same without python3" "archived-key-123456 " "$(ks_vibe_extra sed)"
 has "run_timed: the watcher closes the lock fds" '8>&- 9>&-' "$(sed -n '/^run_timed() {/,/^}/p' "$SRC")"
 has "kilo-login CLI wired" "kilo-login) # sign kilo in" "$(cat "$SRC")"
 # a new Mistral key must not be overwritten by a pending reset's restore

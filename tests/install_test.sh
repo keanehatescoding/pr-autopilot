@@ -15,7 +15,7 @@ ver v1 > "$R/autopilot.sh"; chmod 755 "$R/autopilot.sh"
 printf '#!/bin/bash\n[[ ${FAKE_TESTS:-} == fail ]] && { echo "1 failed"; exit 1; }\necho "9 passed, 0 failed"\n' > "$R/tests/run.sh"
 printf '#!/bin/bash\necho "${FAKE_STATE:-inactive}"\n' > "$R/bin/systemctl"
 chmod 755 "$R/tests/run.sh" "$R/bin/systemctl"
-printf 'state/\n*.new\nc/\nmsg\n' > "$R/.gitignore"
+printf 'state/\n*.new\nc/\nmsg\nPAUSE\n' > "$R/.gitignore"
 echo 'X=1' > "$R/config.sh"
 echo note > "$R/notes.txt"
 cd "$R" || exit 1
@@ -165,6 +165,7 @@ has "rollback: config chmod failure reports" "couldn't set config.sh permissions
 eq  "rollback: config chmod failure restores script" v2 "$(./autopilot.sh)"
 eq  "rollback: config chmod failure restores config" "X=2" "$(cat config.sh)"
 eq  "rollback: config chmod failure adds no tag" fix6 "$(git describe --match 'fix[0-9]*')"
+eq  "rollback: handled failures leave no PAUSE" no "$([[ -e PAUSE ]] && echo yes || echo no)"
 rm -rf "$FB"
 has "rollback: unknown tag refused"  "no tag fix99" "$(inst --rollback fix99)"
 # a retry with both target files already staged is accepted and committed
@@ -173,6 +174,32 @@ out=$(inst --rollback fix1 msg)
 has "staged rollback retry: completes" "fix7 installed" "$out"
 eq  "staged rollback retry: target files live" "v1/X=1" "$(./autopilot.sh)/$(cat config.sh)"
 eq  "staged rollback retry: tagged" fix7 "$(git describe --match 'fix[0-9]*')"
+# interruption tests (last: they add tags). Start from the v2/X=2 pair.
+inst --rollback fix6 >/dev/null
+mkdir -p "$FB"
+# interrupted between the two renames: a signal restores the pair, a hard kill leaves the bot paused
+cat > "$FB/mv" <<'SH'
+#!/bin/bash
+if [[ -n ${KILL_MV:-} && -e ${0%/*}/kill-once && $1 == config.sh.new && $2 == config.sh ]]; then rm "${0%/*}/kill-once"; kill -"$KILL_MV" "$PPID"; exit 1; fi
+exec /usr/bin/mv "$@"
+SH
+chmod +x "$FB/mv"
+touch "$FB/kill-once"
+PATH="$FB:$PATH" KILL_MV=TERM ./install.sh --rollback fix1 >/dev/null 2>&1
+eq  "rollback: TERM restores the pair" "v2/X=2" "$(./autopilot.sh)/$(cat config.sh)"
+eq  "rollback: TERM leaves no PAUSE" no "$([[ -e PAUSE ]] && echo yes || echo no)"
+touch "$FB/kill-once"
+PATH="$FB:$PATH" KILL_MV=KILL ./install.sh --rollback fix1 >/dev/null 2>&1
+eq  "rollback: a hard kill leaves a mixed pair" "v1/X=2" "$(./autopilot.sh)/$(cat config.sh)"
+has "rollback: a hard kill leaves the bot paused" "rollback unfinished" "$(cat PAUSE 2>/dev/null)"
+out=$(inst --rollback fix1 msg)
+eq  "rollback: rerun finishes the pair" "v1/X=1" "$(./autopilot.sh)/$(cat config.sh)"
+eq  "rollback: rerun removes its PAUSE" no "$([[ -e PAUSE ]] && echo yes || echo no)"
+echo mine > PAUSE
+inst --rollback fix2 >/dev/null
+eq  "rollback: an operator's PAUSE is kept" mine "$(cat PAUSE)"
+rm PAUSE
+rm -rf "$FB"
 
 echo "$PASS passed, ${#FAILS[@]} failed  (install.sh)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
