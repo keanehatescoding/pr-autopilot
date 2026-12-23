@@ -159,7 +159,7 @@ known_secrets() { # one per line; never logged
     # and the history keeps values a refresh has since replaced. Only credential-named fields:
     # a handle or provider name in the blocklist would block unrelated posts forever.
     kilo_secret_values
-    [[ -f $STATE/kilo-secret-history ]] && cat "$STATE/kilo-secret-history"
+    [[ -f $STATE/kilo-secret-history ]] && kilo_secret_shape < "$STATE/kilo-secret-history"
     [[ -f $CLAUDE_TOKEN_FILE ]] && cat "$CLAUDE_TOKEN_FILE"; echo
     [[ -f $NTFY_TOPIC_FILE ]] && head -n 1 "$NTFY_TOPIC_FILE" 2>/dev/null; echo
     [[ -f $NTFY_AUTH_FILE ]] && sed -nE 's/^[Aa]uthorization:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+//p' "$NTFY_AUTH_FILE" 2>/dev/null; echo
@@ -200,23 +200,170 @@ for raw in open(sys.argv[1], errors="replace"):
     done
   } | awk 'length($0) >= 12 && !/[@ ]/'
 }
-# kilo_secret_values: the credential fields in the bot's kilo store. The agent can write there, so
-# symlinks are not followed, and URLs, paths and anything with spaces are dropped: kept in the
-# history, one of those would block every later post that mentions it.
+# kilo_secret_shape: keep values that look like the bot's own Kilo grant credentials: the P-256
+# PKCS#8 private key ("key") or the "kilo_..." refresh token. The sandbox can write arbitrary
+# files into the store, so this shape check is not trust: newly seen values are only kept after
+# Kilo's service accepts the credential.
+kilo_secret_shape() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import base64, re, sys
+
+def tlv(b, i, end):
+    if i + 2 > end: raise ValueError
+    tag = b[i]; i += 1
+    n = b[i]; i += 1
+    if n & 0x80:
+        k = n & 0x7f
+        if k == 0 or k > 4 or i + k > end: raise ValueError
+        n = int.from_bytes(b[i:i+k], "big"); i += k
+    if i + n > end: raise ValueError
+    return tag, b[i:i+n], i + n
+
+def children(b):
+    out = []; i = 0
+    while i < len(b):
+        t, v, i = tlv(b, i, len(b)); out.append((t, v))
+    return out
+
+def is_key(v):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", v): return False
+    try:
+        b = base64.urlsafe_b64decode(v + "=" * ((4 - len(v) % 4) % 4))
+        t, v, i = tlv(b, 0, len(b))
+        if t != 0x30 or i != len(b): return False
+        c = children(v)
+        if len(c) != 3 or c[0][0] != 0x02 or c[0][1] not in (b"\x00", b"\x01") or c[1][0] != 0x30 or c[2][0] != 0x04: return False
+        if children(c[1][1]) != [(0x06, bytes.fromhex("2a8648ce3d0201")), (0x06, bytes.fromhex("2a8648ce3d030107"))]: return False
+        it, iv, ii = tlv(c[2][1], 0, len(c[2][1]))
+        if it != 0x30 or ii != len(c[2][1]): return False
+        ic = children(iv)
+        if len(ic) == 4:
+            if ic[2][0] != 0xa0 or ic[2][1] != bytes.fromhex("2a8648ce3d030107"): return False
+            ic = [ic[0], ic[1], ic[3]]
+        if len(ic) != 3 or ic[0][0] != 0x02 or ic[0][1] != b"\x01" or ic[1][0] != 0x04 or len(ic[1][1]) != 32: return False
+        if ic[2][0] != 0xa1: return False
+        pt, pv, pi = tlv(ic[2][1], 0, len(ic[2][1]))
+        return pt == 0x03 and pi == len(ic[2][1]) and len(pv) == 66 and pv[0] == 0 and pv[1] == 4
+    except Exception:
+        return False
+
+def ok(v):
+    if re.fullmatch(r"kilo_[A-Za-z0-9_-]{40,100}={0,2}", v):
+        try:
+            r = v[5:].rstrip("=")
+            if len(r) % 4 == 1: return False
+            base64.urlsafe_b64decode(r + "=" * ((4 - len(r) % 4) % 4))
+            return True
+        except Exception:
+            return False
+    return is_key(v)
+
+for line in sys.stdin:
+    v = line.rstrip("\r\n")
+    if ok(v): print(v)
+'
+  else
+    command grep -E '^(kilo_[A-Za-z0-9_-]{40,100}={0,2}|MIGH[A-Za-z0-9_-]{170,190})$' || true
+  fi
+}
+# kilo_credential_values: grant fields from one .cred record that have the credential shape.
+kilo_credential_values() {
+  [[ -f $1 && ! -L $1 ]] || return 0
+  jq -r '.grant? | (.key?, .refresh?) | select(type == "string")' "$1" 2>/dev/null |
+    awk 'NF && !/[@ ]/ && !/:\/\// && !/^[\/~]/' | kilo_secret_shape
+}
+# kilo_active_credential: the .cred record the file-backend keyring currently selects.
+kilo_active_credential() {
+  local r="$AGENT_ROOT/kilo/data" h f
+  plain_path "$r" kilo-uts && [[ -d $r/kilo-uts ]] || return 1
+  plain_path "$r" kilo-uts/production.keyring.sqlite && [[ -f $r/kilo-uts/production.keyring.sqlite ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    h=$(python3 -c '
+import sqlite3, sys
+try:
+    db = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+    row = db.execute("select handle from account where id = 1").fetchone()
+    if row and isinstance(row[0], str): print(row[0])
+except Exception:
+    pass
+' "$r/kilo-uts/production.keyring.sqlite" 2>/dev/null) || return 1
+  elif command -v sqlite3 >/dev/null 2>&1; then
+    h=$(sqlite3 "$r/kilo-uts/production.keyring.sqlite" 'select handle from account where id=1' 2>/dev/null) || return 1
+  else
+    return 1
+  fi
+  [[ $h =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
+  f="$r/kilo-uts/production.$h.cred"
+  plain_path "$r" "kilo-uts/production.$h.cred" && [[ -f $f ]] || return 1
+  printf '%s\n' "$f"
+}
+# kilo_verify_grant <cred file>: ask Kilo's service, in a throwaway state copy holding only this
+# grant and its keyring, whether it accepts the credential. Real refreshed grants pass; sandbox
+# inventions do not.
+kilo_verify_grant() {
+  local src=$1 r="$AGENT_ROOT/kilo/data" t bin rc
+  [[ -f $src && ! -L $src ]] || return 1
+  bin=$(command -v kilo) || return 1
+  plain_path "$r" kilo-uts/production.keyring.sqlite && [[ -f $r/kilo-uts/production.keyring.sqlite ]] || return 1
+  t=$(mktemp -d) || return 1
+  chmod 700 "$t" || { rm -rf -- "$t"; return 1; }
+  mkdir -m700 -p "$t/data/kilo-uts" "$t/config" "$t/home" "$t/cache" || { rm -rf -- "$t"; return 1; }
+  chmod 700 "$t/data" || { rm -rf -- "$t"; return 1; }
+  if ! cp -p -- "$r/kilo-uts/production.keyring.sqlite" "$t/data/kilo-uts/" ||
+     ! cp -p -- "$src" "$t/data/kilo-uts/$(basename -- "$src")"; then
+    rm -rf -- "$t"; return 1
+  fi
+  if ( cd "$t" && env -i PATH="${PATH:-/usr/bin:/bin}" HOME="$t/home" \
+      XDG_DATA_HOME="$t/data" XDG_CONFIG_HOME="$t/config" XDG_CACHE_HOME="$t/cache" \
+      XDG_STATE_HOME="$t/home/.local/state" KILO_ACCOUNT_BACKEND=file \
+      DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 NO_UPDATE_NOTIFIER=1 TERM=dumb \
+      timeout "${KILO_VERIFY_TIMEOUT:-45}" "$bin" models > "$t/out" 2>/dev/null ) &&
+     command grep -q '[^[:space:]]' "$t/out"; then rc=0; else rc=1; fi
+  rm -rf -- "$t"
+  (( rc == 0 ))
+}
+# kilo_secret_values: the credential fields Kilo currently selects for the bot. Other .cred
+# records and the legacy auth.json are writable by the sandbox and have no verified provenance, so
+# only the selected credential's grant fields are matched here (the snapshot below adds old ones
+# to the history once the service confirms them); values keep the grant shape too.
 kilo_secret_values() {
-  local r="$AGENT_ROOT/kilo/data"
-  { plain_path "$r" kilo-uts && [[ -d $r/kilo-uts ]] && find "$r/kilo-uts" -maxdepth 1 -type f -name '*.cred' -exec jq -r '.grant? | .key?, .refresh?' {} + 2>/dev/null
-    plain_path "$r" kilo/auth.json && [[ -f $r/kilo/auth.json ]] && jq -r '.. | objects | (.access?, .refresh?, .token?, .key?) | select(type == "string")' "$r/kilo/auth.json" 2>/dev/null
-  } | awk 'NF && !/[@ ]/ && !/:\/\// && !/^[\/~]/'
+  local f
+  f=$(kilo_active_credential 2>/dev/null) || return 0
+  kilo_credential_values "$f"
 }
 # Kilo's account store is writable by the agent and Kilo refreshes its tokens: a value can appear
 # in generated output and then be replaced in the store before the publication guard scans it.
-# Keep every value the store has held (state/ is never bound into a sandbox).
+# Keep every real credential the store has held (state/ is never bound into a sandbox), but only
+# after Kilo's service accepts the active credential: a sandbox-written string must not become a
+# permanent global matcher. The shape check prunes junk already in the history.
 kilo_secret_snapshot() {
-  local out h="$STATE/kilo-secret-history"
-  out=$(kilo_secret_values | awk 'length($0) >= 16' | sort -u)
-  [[ -n $out ]] || return 0
-  ( umask 077; { cat "$h" 2>/dev/null; printf '%s\n' "$out"; } | awk 'NF && !seen[$0]++' > "$h.new" && mv "$h.new" "$h" )
+  local h="$STATE/kilo-secret-history" f vals v hist need
+  hist=$(mktemp) || return 0
+  if [[ -f $h ]]; then kilo_secret_shape < "$h" | awk 'NF && !seen[$0]++' > "$hist"; fi
+  f=$(kilo_active_credential 2>/dev/null) || f=
+  if [[ -n $f ]]; then
+    vals=$(kilo_credential_values "$f" | awk 'NF && !seen[$0]++')
+    if [[ -n $vals ]]; then
+      need=0
+      while IFS= read -r v; do
+        [[ -n $v ]] || continue
+        command grep -qxF -- "$v" "$hist" || { need=1; break; }
+      done <<<"$vals"
+      if (( need )) && kilo_verify_grant "$f"; then
+        while IFS= read -r v; do
+          [[ -n $v ]] || continue
+          command grep -qxF -- "$v" "$hist" || printf '%s\n' "$v" >> "$hist"
+        done <<<"$vals"
+      fi
+    fi
+  fi
+  if [[ -s $hist || -e $h ]]; then
+    ( umask 077; awk 'NF && !seen[$0]++' "$hist" > "$h.new" && mv "$h.new" "$h" )
+  fi
+  local rc=$?
+  rm -f -- "$hist"
+  return $rc
 }
 secret_in() { # text on stdin; succeeds if it holds a credential (prints the kind, never the value)
   local t; t=$(cat)
@@ -2989,7 +3136,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
     sleep 5
   done
   (( w > 0 && w <= 12 )) && log "  waited $(( w * 5 ))s for the network"
-  [[ $DRY_RUN == 1 ]] || flush_ntfy
+  [[ $DRY_RUN == 1 ]] || { flush_ntfy; kilo_secret_snapshot; }
   apply_free_ranking
   if [[ ${FREE_AUTO:-0} == 1 && $DRY_RUN != 1 ]]; then
     local order="${FREE_AGENTS[*]}" old; old=$(cat "$STATE/free-order" 2>/dev/null)
@@ -4030,6 +4177,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     "${sb[@]}" -- kilo auth login
     echo; echo "Checking the bot's kilo login..."
     if kilo_login_probe; then
+      kilo_secret_snapshot
       rm -f "$KILO_LOGIN_MARK"; write_atomic "$KILO_LOGIN_OK" "$(date -Is)"
       echo "OK: the bot's kilo is signed in (stored in $AGENT_ROOT/kilo/data, only the bot uses it)."
     else

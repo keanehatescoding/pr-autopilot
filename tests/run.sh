@@ -1841,23 +1841,74 @@ has "mwg pinned version mwg_version=1.0.2" 'mwg_version=1.0.2' "$(cat "$SRC")"
 has "mwg pinned binary MWG_BIN" 'MWG_BIN="${MWG_BIN:-$MWG_TOOLS/node_modules/.bin/modern-web-guidance}"' "$(cat "$SRC")"
 has "mwg read-only MWG_TOOLS" 'MWG_TOOLS="${MWG_TOOLS:-$HOME/.local/share/pr-autopilot-tools}"' "$(cat "$SRC")"
 has "secret_in intact" 'known_secrets' "$(sed -n '/^secret_in() {/,/^}/p' "$SRC")"
+# Shape-valid Kilo grant fixtures, built at runtime (no secret-looking literals in the suite).
+kilo_tkey() { python3 -c 'import base64,sys; n=int(sys.argv[1]); d=bytes.fromhex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420")+bytes([n])*32+bytes.fromhex("a14403420004")+bytes([n+1])*64; print(base64.urlsafe_b64encode(d).decode().rstrip("="))' "${1:-1}"; }
+kilo_tref() { python3 -c 'import sys; print("kilo_" + chr(97 + int(sys.argv[1]) % 26) * 68)' "${1:-1}"; }
+ks_shape() ( printf '%s\n' keanehatescoding "$(kilo_tkey 1)" "$(kilo_tref 1)" 'https://x.invalid/a' | kilo_secret_shape | wc -l )
+eq "secrets: only Kilo grant-shaped values pass the matcher filter" "2" "$(ks_shape)"
 # the bot's own kilo account store (file backend) is a credential source the scan must know
 ks_bot() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
-  mkdir -p "$HOME" "$AGENT_ROOT/kilo/data/kilo-uts"; CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
-  echo '{"grant":{"key":"botkilo-credential-1","refresh":"botkilo-refresh-1"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/production.active.cred"
-  echo botkilo-history-1 > "$STATE/kilo-secret-history"
+  mkdir -p "$HOME" "$AGENT_ROOT/kilo/data/kilo-uts" "$AGENT_ROOT/kilo/data/kilo"
+  local k1 r1 k2 r2 k3 r3 k4; k1=$(kilo_tkey 1); r1=$(kilo_tref 1); k2=$(kilo_tkey 2); r2=$(kilo_tref 2)
+  k3=$(kilo_tkey 3); r3=$(kilo_tref 3); k4=$(kilo_tkey 4)
+  active="$AGENT_ROOT/kilo/data/kilo-uts/production.active.cred"
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$active"
+  jq -n --arg k "$k3" --arg r "$r3" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/poison.cred"
+  jq -n --arg k "$k4" '{grant:{key:$k,refresh:"keanehatescoding"}}' > "$AGENT_ROOT/kilo/data/kilo/auth.json"
+  printf '%s\n%s\n%s\n' "$k2" "$r2" keanehatescoding > "$STATE/kilo-secret-history"
+  kilo_active_credential() { printf '%s\n' "$active"; }
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
   eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
-  known_secrets | grep -cE 'botkilo-(credential|refresh|history)-1'; rm -rf "$st" )
-eq "secrets: the sandboxed kilo account store and its history are scanned" "3" "$(ks_bot)"
-# a token that kilo refreshed away after it appeared in output is still a known secret
+  printf '%s %s %s %s %s %s %s %s\n' "$(known_secrets | grep -cxF "$k1")" "$(known_secrets | grep -cxF "$r1")" \
+    "$(known_secrets | grep -cxF "$k2")" "$(known_secrets | grep -cxF "$r2")" \
+    "$(known_secrets | grep -c keanehatescoding)" "$(known_secrets | grep -cxF "$k3")" \
+    "$(known_secrets | grep -cxF "$r3")" "$(known_secrets | grep -cxF "$k4")"; rm -rf "$st" )
+eq "secrets: the selected kilo credential and validated history are scanned only" "1 1 1 1 0 0 0 0" "$(ks_bot)"
+# a token that kilo refreshed away after it appeared in output is still a known secret, after the
+# service confirms it; an unconfirmed/sandbox-written value never enters the permanent history
 ks_snap() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts"
+  local k1 r1 k2 r2; k1=$(kilo_tkey 1); r1=$(kilo_tref 1); k2=$(kilo_tkey 2); r2=$(kilo_tref 2)
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 0; }
   eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
-  echo '{"grant":{"key":"old-credential-1","refresh":"old-refresh-0001"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
   kilo_secret_snapshot
-  echo '{"grant":{"key":"new-credential-1","refresh":"new-refresh-0001"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  jq -n --arg k "$k2" --arg r "$r2" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 1; }
+  kilo_secret_snapshot; local after_fail=$(grep -cF "$k2" "$STATE/kilo-secret-history")
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 0; }
   kilo_secret_snapshot
-  sort "$STATE/kilo-secret-history" | tr '\n' ' '; rm -rf "$st" )
-eq "secrets: a refreshed-away kilo credential stays in the history" "new-credential-1 new-refresh-0001 old-credential-1 old-refresh-0001 " "$(ks_snap)"
+  printf 'calls=%s fail_added=%s old=%s new=%s\n' "$calls" "$after_fail" \
+    "$(grep -cxF "$k1" "$STATE/kilo-secret-history")$(grep -cxF "$r1" "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$k2" "$STATE/kilo-secret-history")$(grep -cxF "$r2" "$STATE/kilo-secret-history")"
+  kilo_secret_snapshot; rm -rf "$st" )
+eq "secrets: a refreshed-away kilo credential stays in the history only after service confirmation" "calls=1 fail_added=0 old=11 new=11" "$(ks_snap)"
+ks_poison() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  local k1 r1; k1=$(kilo_tkey 1); r1=$(kilo_tref 1)
+  printf '%s\n%s\n%s\n%s\n' "$k1" keanehatescoding "kilo_$(printf 'A%.0s' {1..20})" "$r1" > "$STATE/kilo-secret-history"
+  echo '{"grant":{"key":"keanehatescoding"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 0; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  kilo_secret_snapshot
+  printf 'calls=%s kept=%s poison=%s\n' "$calls" "$(wc -l < "$STATE/kilo-secret-history")" "$(grep -c keanehatescoding "$STATE/kilo-secret-history")"; rm -rf "$st" )
+eq "secrets: junk in the history is pruned and arbitrary sandbox strings are never validated or kept" "calls=0 kept=2 poison=0" "$(ks_poison)"
+# unselected store records are not provenance; only the active, service-verified credential is kept
+ks_store() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  local k1 r1 k2 r2; k1=$(kilo_tkey 1); r1=$(kilo_tref 1); k2=$(kilo_tkey 2); r2=$(kilo_tref 2)
+  active="$AGENT_ROOT/kilo/data/kilo-uts/production.active.cred"
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$active"
+  jq -n --arg k "$k2" --arg r "$r2" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/poison.cred"
+  echo '{"grant":{"key":"keanehatescoding"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/other.cred"
+  kilo_active_credential() { printf '%s\n' "$active"; }
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 0; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  kilo_secret_snapshot
+  printf 'calls=%s kept=%s ok=%s extra=%s poison=%s live=%s\n' "$calls" "$(wc -l < "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$k1" "$STATE/kilo-secret-history")$(grep -cxF "$r1" "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$k2" "$STATE/kilo-secret-history")$(grep -cxF "$r2" "$STATE/kilo-secret-history")" \
+    "$(grep -c keanehatescoding "$STATE/kilo-secret-history")" "$(kilo_secret_values | wc -l)"; rm -rf "$st" )
+eq "secrets: only the active verified credential enters the history and live matcher" "calls=1 kept=2 ok=11 extra=00 poison=0 live=2" "$(ks_store)"
 # a reset can move vibe's key out of its live home while a saved reply still depends on it
 ks_vibe() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
   mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep.stale-1/.vibe" "$AGENT_ROOT/vibe/home/.vibe"
@@ -1887,14 +1938,25 @@ has "learn: a learn run cannot write the real login markers" 'KILO_LOGIN_OK="$ST
 has "PROTECTED_PATHS intact" 'PROTECTED_PATHS' "$(cat "$T/../config.sh")"
 
 # ---- PR 2 review fixes -------------------------------------------------------------------------
-r2_hist() ( W2=$(mktemp -d); AGENT_ROOT=$W2/a; STATE=$W2/s; mkdir -p "$AGENT_ROOT/kilo/data/kilo" "$STATE"
-  echo '{"key":"https://github.com/o/r","token":"/home/someone/project","refresh":"abcDEF0123456789+/tok="}' > "$AGENT_ROOT/kilo/data/kilo/auth.json"
-  kilo_secret_snapshot; cat "$STATE/kilo-secret-history"; rm -rf "$W2" )
-eq "r2: URLs and paths never enter the kilo secret history" "abcDEF0123456789+/tok=" "$(r2_hist)"
-r2_link() ( W2=$(mktemp -d); AGENT_ROOT=$W2/a; STATE=$W2/s; mkdir -p "$AGENT_ROOT/kilo/data/kilo" "$STATE"
-  echo '{"key":"outsideoutside0123456789"}' > "$W2/outside"; ln -s "$W2/outside" "$AGENT_ROOT/kilo/data/kilo/auth.json"
-  kilo_secret_snapshot; cat "$STATE/kilo-secret-history" 2>/dev/null; rm -rf "$W2" )
-eq "r2: a symlinked kilo auth.json is not read" "" "$(r2_link)"
+r2_hist() ( W2=$(mktemp -d); AGENT_ROOT=$W2/a; STATE=$W2/s; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$AGENT_ROOT/kilo/data/kilo" "$STATE"
+  jq -n --arg k "$(kilo_tkey 1)" --arg r "$(kilo_tref 1)" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  echo '{"grant":{"key":"https://github.com/o/r","refresh":"/home/someone/project"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/b.cred"
+  echo '{"key":"https://github.com/o/r","token":"/home/someone/project","refresh":"'"$(kilo_tkey 2)"'"}' > "$AGENT_ROOT/kilo/data/kilo/auth.json"
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  kilo_verify_grant() { return 0; }
+  kilo_secret_snapshot
+  printf 'lines=%s bad=%s auth=%s\n' "$(wc -l < "$STATE/kilo-secret-history")" \
+    "$(grep -cE 'https|/home|project' "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$(kilo_tkey 2)" "$STATE/kilo-secret-history")"; rm -rf "$W2" )
+eq "r2: URLs/paths and unproven auth.json values never enter the kilo secret history" "lines=2 bad=0 auth=0" "$(r2_hist)"
+r2_link() ( W2=$(mktemp -d); AGENT_ROOT=$W2/a; STATE=$W2/s; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  jq -n --arg k "$(kilo_tkey 1)" --arg r "$(kilo_tref 1)" '{grant:{key:$k,refresh:$r}}' > "$W2/outside"
+  ln -s "$W2/outside" "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  kilo_verify_grant() { return 0; }
+  kilo_secret_snapshot
+  printf 'snap=%s live=%s\n' "$(cat "$STATE/kilo-secret-history" 2>/dev/null)" "$(kilo_secret_values)"; rm -rf "$W2" )
+eq "r2: a symlinked kilo credential is not read" "snap= live=" "$(r2_link)"
 r2_limit() ( f=$(mktemp); echo '{"type":"error","error":{"status":429,"message":"Sign up for free"}}' > "$f"
   printf '[%s][%s]' "$(free_limited "$f" kilo)" "$(free_limited "$f" opencode)"; rm -f "$f" )
 eq "r2: signed-out wording only skips the rate limit for kilo" "[][0]" "$(r2_limit)"

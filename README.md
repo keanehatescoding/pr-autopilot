@@ -63,10 +63,14 @@ pushes may contain a credential: common token formats (GitHub, Anthropic, OpenAI
 keys) or the exact value of your own gh/opencode/kilo/Claude logins. A hit is blocked and alerted; a blocked
 push is saved as a patch in `state/blocked/` (mode 600) and the PR gets `autopilot-needs-human`. Notifications
 that would carry such text are withheld too.
-If a post is blocked for holding one of your own tokens and it plainly doesn't, `state/kilo-secret-history`
-may contain a junk value: a sandboxed Kilo run can write to its own account store, and every value seen
-there is remembered. Remove that line, and the record holding it under `state/agents/kilo/data/`. Keep the
-other lines, which may be real tokens Kilo has since replaced.
+The bot follows Kilo's own account store (`state/agents/kilo/data/kilo-uts`), so a token Kilo refreshes
+away is still treated as yours. `state/kilo-secret-history` keeps only Kilo grant-shaped values (its P-256
+private key or a `kilo_` refresh token), and adds new ones only after Kilo's service accepts the active
+credential from an isolated copy of the store: values an agent writes there without that proof never
+enter the permanent history, and old non-grant junk in it is pruned automatically. If a post is still
+blocked by a stale token and it plainly isn't one, inspect the history without sharing it, remove that
+line and the `.cred` record holding it under `state/agents/kilo/data/`, and keep the other lines, which
+may be real tokens Kilo has since replaced.
 
 ## Budget (the plan is also used interactively)
 Before each Claude run it reads the plan's real utilization (a ~3k-token Haiku call, skipped when the last
