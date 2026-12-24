@@ -123,6 +123,7 @@ for flag in assume-unchanged skip-worktree; do
   eq  "rollback: $flag target, script untouched" v1 "$(./autopilot.sh)"
   git update-index --no-$flag config.sh
 done
+has "rollback: the PAUSE marker is published whole" 'ln "PAUSE.$$.tmp" PAUSE' "$(cat install.sh)"
 exec 8>state/lock; flock -n 8
 has "install: held tick lock refused" "holds state/lock" "$(inst c/fix6.sh msg)"
 eq  "install: held tick lock adds no tag" fix5 "$(git describe --match 'fix[0-9]*')"

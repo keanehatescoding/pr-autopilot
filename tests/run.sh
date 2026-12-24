@@ -1466,13 +1466,13 @@ unsure() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=o
   pr='{"head":"a","threads":[{"id":"t1","seen":"x"},{"id":"t2","seen":"x"}]}'
   finish_fix r 1 b "$pr" '{"fixed":["t2"]}' 1; echo "${FINISH_LEFT[*]-}"; rm -rf "$st" )
 eq "fix replay: a lookup failure doesn't turn an unaddressed thread into a resolution" "t2" "$(unsure)"
-# the bot's own needs-human label doesn't cancel what it still owes; stuck still does
-own() ( eval "$(sed -n '/^fix_pr_state() {/,/^}/p' "$SRC")"; OWNER=o LABEL=autopilot
-  gh() { jq -n --arg l "$lb" '{state:"OPEN",labels:[{name:"autopilot"},{name:$l}]}'; }
-  for lb in autopilot-needs-human autopilot-stuck; do
-    fix_pr_state r 1 >/dev/null; printf '%s' $?; fix_pr_state r 1 own >/dev/null; printf '%s ' $?
-  done )
-eq "fix replay: the bot's own hand-off label doesn't park its thread retry" "10 11 " "$(own)"
+# giving up on threads tells the owner, unless the PR is over
+ab() ( eval "$(sed -n '/^abandon_threads() {/,/^}/p' "$SRC")"; log() { :; }; retire_fix() { :; }
+  notify() { printf 'told:%s ' "${3##*: }"; }
+  for w in "the PR is parked (x)" "the PR is MERGED"; do abandon_threads j p '{"repo":"r","n":1,"threads":[{"id":"t"}]}' "$w"; done )
+eq "fix replay: giving up on threads notifies the owner unless the PR is over" "told:the PR is parked (x) " "$(ab)"
+has "prompt: a replay's watermark covers only comments the agent was shown" \
+  'last_at:((if $reopen and ($replies | length) <= 2500 then $l else $f end).createdAt' "$(cat "$SRC")"
 # ledger replacements are made beside the ledgers
 tmpd() ( eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
   has_=$(declare -f kilo_secret_snapshot | grep -c 'mktemp "$STATE/.kilo-'); echo "$has_" )
@@ -1641,7 +1641,7 @@ if declare -F replay_fix >/dev/null; then
   eq "fix replay: a thread with newer feedback is left for the next round" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t2 " "$(fr recover-moved)"
   eq "fix replay: a threads-only record never pushes a fix that was taken off the branch" \
-     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=0 actions=" "$(fr threads-removed)"
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=0 actions=notify threads " "$(fr threads-removed)"
   # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
   eq "fix replay: upstream .github changes from a base merge are not held against it" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"

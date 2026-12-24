@@ -164,7 +164,9 @@ restore() {
 }
 if [[ $mode == rollback ]]; then
   swapping=$(git rev-parse HEAD)
-  [[ -e PAUSE ]] || echo "$PAUSE_MARK (to $rollback); run it again to finish. Removed automatically." > PAUSE
+  echo "$PAUSE_MARK (to $rollback); run it again to finish. Removed automatically." > "PAUSE.$$.tmp"
+  ln "PAUSE.$$.tmp" PAUSE 2>/dev/null || [[ -e PAUSE ]] || die "couldn't create PAUSE"
+  rm -f "PAUSE.$$.tmp"
 fi
 if [[ $mode != rollback ]] || ! $script_same; then
   staging=1

@@ -2143,9 +2143,12 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
                  and ((($l.author.login // "") | test($trusted)) or (($l.author.login // "") == $owner and ($l | isdecline | not)))
                  and ($l.createdAt > $dec[0].createdAt) and (.id | IN($reseen[]) | not)) as $reopen
               | select((.isResolved|not) or $reopen)
-              | {id, path, line, last_at:($l.createdAt // ""), author:$f.author.login, body:($f.body | clean | .[0:2500]),
-                 reply:(if $reopen then [$cs[1:][] | "[\(if isdecline then "pr-autopilot (the bot)" else .author.login end)]: \(.body | clean)"] | join("\n\n") | .[0:2500]
-                        else null end)}]
+              | (if $reopen then [$cs[1:][] | "[\(if isdecline then "pr-autopilot (the bot)" else .author.login end)]: \(.body | clean)"] | join("\n\n")
+                 else null end) as $replies
+              # last_at: the newest comment the prompt shows in full; a replay leaves anything newer open
+              | {id, path, line, author:$f.author.login, body:($f.body | clean | .[0:2500]),
+                 last_at:((if $reopen and ($replies | length) <= 2500 then $l else $f end).createdAt // ""),
+                 reply:(if $reopen then $replies | .[0:2500] else null end)}]
    }]' "$STATE/prs.raw.json"
 }
 
@@ -2579,7 +2582,7 @@ thread_moved() {
 finish_fix() {
   local repo=$1 n=$2 branch=$3 pr=$4 out=$5 ahead=$6 recover=${7:-0}
   local d=$WT_DIR cbi tid tpath reason touched tr seen esc replayed from="$REMOTE/$branch"
-  FINISH_LEFT=() FINISH_ESCALATE= FINISH_HANDED=   # what GitHub didn't let us finish; returns 1 if anything
+  FINISH_LEFT=() FINISH_ESCALATE=   # what GitHub didn't let us finish; returns 1 if anything
   # after an earlier push the branch tip is our own commit: diff from the head the fix started on
   (( recover )) && from=$(jq -r .head <<<"$pr")
   if (( ahead > 0 && recover != 2 )); then
@@ -2644,7 +2647,7 @@ _(pr-autopilot)_"
     if gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null || [[ $replayed != true ]]; then esc=label; fi
   fi
   if [[ $esc == label ]]; then
-    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")" && { esc=; FINISH_HANDED=1; }
+    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")" && esc=
   fi
   FINISH_ESCALATE=$esc
   (( ${#FINISH_LEFT[@]} == 0 )) && [[ -z $FINISH_ESCALATE ]]
@@ -2927,13 +2930,13 @@ shelve_unpushed() {
 }
 # fix_pr_state <repo> <n>: print why a saved fix must not be pushed (the PR is not open, lost the
 # autopilot label, or is parked), or nothing when still eligible. rc 2 = GitHub lookup failed.
-fix_pr_state() { # <repo> <n> [own]: with "own", needs-human is the bot's own label and doesn't park
+fix_pr_state() {
   local info state labels
   info=$(gh pr view "$2" -R "$OWNER/$1" --json state,labels 2>/dev/null) || return 2
   state=$(jq -r .state <<<"$info"); labels=$(jq -r '[.labels[].name] | join(",")' <<<"$info")
   if [[ $state != OPEN ]]; then printf 'the PR is %s\n' "$state"; return 1; fi
   if [[ ,$labels, != *",$LABEL,"* ]]; then printf 'the PR lost its %s label\n' "$LABEL"; return 1; fi
-  if [[ ,$labels, == *",$LABEL-needs-human,"* && ${3:-} != own || ,$labels, == *",$LABEL-stuck,"* ]]; then
+  if [[ ,$labels, == *",$LABEL-needs-human,"* || ,$labels, == *",$LABEL-stuck,"* ]]; then
     printf 'the PR is parked (%s)\n' "$labels"; return 1
   fi
   return 0
@@ -2947,8 +2950,7 @@ replay_fix() {
   head=$(jq -r .head <<<"$out"); commit=$(jq -r .commit <<<"$out")
   only=$(jq -r '.threads_only // false' <<<"$out")   # pushed already; some threads still unfinished
   # a failed lookup is not a verdict on the PR: keep the work and try again in 6h
-  local own=; [[ $only == true && $(jq -r '.handed_off // false' <<<"$out") == true ]] && own=own
-  reason=$(fix_pr_state "$repo" "$n" "$own"); rc=$?
+  reason=$(fix_pr_state "$repo" "$n"); rc=$?
   if (( rc == 2 )); then touch "${j%.json}.tried"; return 0; fi
   if (( rc == 1 )); then
     [[ $only == true ]] && { abandon_threads "$j" "$p" "$out" "$reason"; return 1; }
@@ -3003,9 +3005,8 @@ replay_fix() {
     shelve_unpushed "$j" "$p" "$repo" "the branch moved since the fix (now ${rh:0:8}, saved ${head:0:8})"; return 1
   fi
   if (( left )); then   # keep just the unfinished threads and retry in 6h; the record's age is kept
-    jq -c --arg e "$FINISH_ESCALATE" --arg h "$FINISH_HANDED" --args '.threads |= map(select(.id as $i | $ARGS.positional | index($i)))
-      | .threads_only = true | .escalate = $e
-      | .handed_off = (.handed_off == true or $h == "1")' "${FINISH_LEFT[@]}" < "$j" > "$j.tmp" && touch -r "$j" "$j.tmp" && mv -f "$j.tmp" "$j"
+    jq -c --arg e "$FINISH_ESCALATE" --args '.threads |= map(select(.id as $i | $ARGS.positional | index($i)))
+      | .threads_only = true | .escalate = $e' "${FINISH_LEFT[@]}" < "$j" > "$j.tmp" && touch -r "$j" "$j.tmp" && mv -f "$j.tmp" "$j"
     touch "${j%.json}.tried"; log "  ${#FINISH_LEFT[@]} thread(s)${FINISH_ESCALATE:+ and the hand-off to you} not finished; retrying later"; return 0
   fi
   retire_fix "$j" "$p"
@@ -3013,9 +3014,14 @@ replay_fix() {
 }
 # abandon_threads <record> <patch> <json> <why>: give up what is left of a published fix
 abandon_threads() {
-  log "  $4; giving up on the unfinished threads of $(basename "$1")"
-  [[ -z $(jq -r '.escalate // ""' <<<"$3") ]] || notify normal "pr-autopilot: $(jq -r '"\(.repo)#\(.n)"' <<<"$3") needs you" \
-    "A saved fix asked for a human, but GitHub didn't accept the comment or label" "escalate $(basename "$1")"
+  local left why="$4"
+  left=$(jq '.threads | length' <<<"$3")
+  log "  $why; giving up on the unfinished threads of $(basename "$1")"
+  [[ $(jq -r '.escalate // ""' <<<"$3") == "" ]] || why+="; it had also asked for a human, which GitHub didn't accept"
+  # a closed or merged PR has nothing left to tell you
+  [[ $4 == "the PR is CLOSED" || $4 == "the PR is MERGED" ]] ||
+    notify normal "pr-autopilot: $(jq -r '"\(.repo)#\(.n)"' <<<"$3") needs you" \
+      "A pushed fix has $left review thread(s) left unanswered or unresolved: $why" "threads $(basename "$1")"
   retire_fix "$1" "$2"
 }
 # retire_fix <record> <patch>: the commits are published; keep the pair for the owner
