@@ -374,7 +374,8 @@ kilo_secret_snapshot() { # [observe]: observe=record unverified active values ar
       fi
     fi
   fi
-  hist_new=$(mktemp) && pend_new=$(mktemp) || {
+  # beside the ledgers, so each mv is a rename: a copy that fails halfway would cut one short
+  mkdir -p "$STATE" && hist_new=$(mktemp "$STATE/.kilo-history.XXXXXX") && pend_new=$(mktemp "$STATE/.kilo-pending.XXXXXX") || {
     rm -f -- "$hist" "$pend" "${hist_new:-}" "${pend_new:-}"; return 1; }
   if [[ -s $hist || -e $h ]]; then
     awk 'NF && !seen[$0]++' "$hist" > "$hist_new" &&
@@ -2578,7 +2579,7 @@ thread_moved() {
 finish_fix() {
   local repo=$1 n=$2 branch=$3 pr=$4 out=$5 ahead=$6 recover=${7:-0}
   local d=$WT_DIR cbi tid tpath reason touched tr seen esc replayed from="$REMOTE/$branch"
-  FINISH_LEFT=() FINISH_ESCALATE=   # what GitHub didn't let us finish; returns 1 if anything
+  FINISH_LEFT=() FINISH_ESCALATE= FINISH_HANDED=   # what GitHub didn't let us finish; returns 1 if anything
   # after an earlier push the branch tip is our own commit: diff from the head the fix started on
   (( recover )) && from=$(jq -r .head <<<"$pr")
   if (( ahead > 0 && recover != 2 )); then
@@ -2597,13 +2598,23 @@ finish_fix() {
   touched=$(git -C "$d" diff --name-only "$from" HEAD 2>/dev/null)
   while IFS=$'\t' read -r tid tpath; do
     [[ -z $tid ]] && continue
+    reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
+    # a threads-only retry: it was chosen the first time, and later commits don't undo that
+    if [[ -z $reason ]] && (( recover != 2 )); then
+      (( ahead > 0 )) || continue
+      # "fixed" given: trust it. Missing (weaker models skip optional keys): fall back to the file.
+      case $(jq -r --arg t "$tid" 'if (.fixed | type) == "array" and (.fixed | length) > 0 then (.fixed | index($t) != null) else "nolist" end' <<<"$out") in
+        true) ;;
+        nolist) $GREP -qxF -- "$tpath" <<<"$touched" || { log "  leaving the thread on $tpath open: its file is unchanged"; continue; } ;;
+        *) log "  leaving the thread on $tpath open: the agent did not list it as fixed"; continue ;;
+      esac
+    fi
     seen=$(jq -r --arg t "$tid" '.threads[] | select(.id == $t) | .seen // empty' <<<"$pr")
     if [[ -n $seen ]]; then   # a replayed decision is old: newer feedback goes to the next fix round
       thread_moved "$tid" "$seen"; tr=$?
       (( tr == 0 )) && { log "  leaving thread $tid open: it has comments the fix didn't see"; continue; }
       (( tr == 2 )) && { log "  leaving thread $tid open: couldn't read its comments"; FINISH_LEFT+=("$tid"); continue; }
     fi
-    reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
     if [[ -n $reason ]]; then
       local post=1 reply="Not applying this: $reason
 
@@ -2618,15 +2629,6 @@ _(pr-autopilot)_"
         safe_text "thread reply" "$repo#$n" "$reason" || continue
         gh api graphql -f id="$tid" -f body="$reply" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || { FINISH_LEFT+=("$tid"); continue; }
       fi
-    elif (( recover == 2 )); then :   # it was chosen for resolving the first time; later commits don't undo that
-    elif (( ahead == 0 )); then continue
-    else
-      # "fixed" given: trust it. Missing (weaker models skip optional keys): fall back to the file.
-      case $(jq -r --arg t "$tid" 'if (.fixed | type) == "array" and (.fixed | length) > 0 then (.fixed | index($t) != null) else "nolist" end' <<<"$out") in
-        true) ;;
-        nolist) $GREP -qxF -- "$tpath" <<<"$touched" || { log "  leaving the thread on $tpath open: its file is unchanged"; continue; } ;;
-        *) log "  leaving the thread on $tpath open: the agent did not list it as fixed"; continue ;;
-      esac
     fi
     gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}' >/dev/null || FINISH_LEFT+=("$tid")
   done < <(jq -r '.threads[] | [.id, (.path // "")] | @tsv' <<<"$pr")
@@ -2642,7 +2644,7 @@ _(pr-autopilot)_"
     if gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null || [[ $replayed != true ]]; then esc=label; fi
   fi
   if [[ $esc == label ]]; then
-    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")" && esc=
+    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")" && { esc=; FINISH_HANDED=1; }
   fi
   FINISH_ESCALATE=$esc
   (( ${#FINISH_LEFT[@]} == 0 )) && [[ -z $FINISH_ESCALATE ]]
@@ -2925,13 +2927,13 @@ shelve_unpushed() {
 }
 # fix_pr_state <repo> <n>: print why a saved fix must not be pushed (the PR is not open, lost the
 # autopilot label, or is parked), or nothing when still eligible. rc 2 = GitHub lookup failed.
-fix_pr_state() {
+fix_pr_state() { # <repo> <n> [own]: with "own", needs-human is the bot's own label and doesn't park
   local info state labels
   info=$(gh pr view "$2" -R "$OWNER/$1" --json state,labels 2>/dev/null) || return 2
   state=$(jq -r .state <<<"$info"); labels=$(jq -r '[.labels[].name] | join(",")' <<<"$info")
   if [[ $state != OPEN ]]; then printf 'the PR is %s\n' "$state"; return 1; fi
   if [[ ,$labels, != *",$LABEL,"* ]]; then printf 'the PR lost its %s label\n' "$LABEL"; return 1; fi
-  if [[ ,$labels, == *",$LABEL-needs-human,"* || ,$labels, == *",$LABEL-stuck,"* ]]; then
+  if [[ ,$labels, == *",$LABEL-needs-human,"* && ${3:-} != own || ,$labels, == *",$LABEL-stuck,"* ]]; then
     printf 'the PR is parked (%s)\n' "$labels"; return 1
   fi
   return 0
@@ -2945,10 +2947,11 @@ replay_fix() {
   head=$(jq -r .head <<<"$out"); commit=$(jq -r .commit <<<"$out")
   only=$(jq -r '.threads_only // false' <<<"$out")   # pushed already; some threads still unfinished
   # a failed lookup is not a verdict on the PR: keep the work and try again in 6h
-  reason=$(fix_pr_state "$repo" "$n"); rc=$?
+  local own=; [[ $only == true && $(jq -r '.handed_off // false' <<<"$out") == true ]] && own=own
+  reason=$(fix_pr_state "$repo" "$n" "$own"); rc=$?
   if (( rc == 2 )); then touch "${j%.json}.tried"; return 0; fi
   if (( rc == 1 )); then
-    [[ $only == true ]] && { log "  $repo#$n: $reason; leaving its remaining threads"; retire_fix "$j" "$p"; return 1; }
+    [[ $only == true ]] && { abandon_threads "$j" "$p" "$out" "$reason"; return 1; }
     shelve_unpushed "$j" "$p" "$repo" "$reason"; return 1
   fi
   log "finishing the saved fix for $repo#$n"
@@ -2967,6 +2970,8 @@ replay_fix() {
     log "  its commits are already on $branch; finishing without pushing"
     how=1; [[ $only == true ]] && how=2
     finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" "$how" || left=1
+  elif [[ $only == true ]]; then   # it landed once; if it was taken off the branch, that stands
+    abandon_threads "$j" "$p" "$out" "the fix is no longer on $branch"; return 1
   elif [[ $rh == "$head" ]]; then
     if ! git -C "$WT_DIR" am -q --3way "$p" >/dev/null 2>&1; then
       git -C "$WT_DIR" am --abort 2>/dev/null; shelve_unpushed "$j" "$p" "$repo" "it no longer applies to $branch"; return 1
@@ -2998,12 +3003,20 @@ replay_fix() {
     shelve_unpushed "$j" "$p" "$repo" "the branch moved since the fix (now ${rh:0:8}, saved ${head:0:8})"; return 1
   fi
   if (( left )); then   # keep just the unfinished threads and retry in 6h; the record's age is kept
-    jq -c --arg e "$FINISH_ESCALATE" --args '.threads |= map(select(.id as $i | $ARGS.positional | index($i)))
-      | .threads_only = true | .escalate = $e' "${FINISH_LEFT[@]}" < "$j" > "$j.tmp" && touch -r "$j" "$j.tmp" && mv -f "$j.tmp" "$j"
+    jq -c --arg e "$FINISH_ESCALATE" --arg h "$FINISH_HANDED" --args '.threads |= map(select(.id as $i | $ARGS.positional | index($i)))
+      | .threads_only = true | .escalate = $e
+      | .handed_off = (.handed_off == true or $h == "1")' "${FINISH_LEFT[@]}" < "$j" > "$j.tmp" && touch -r "$j" "$j.tmp" && mv -f "$j.tmp" "$j"
     touch "${j%.json}.tried"; log "  ${#FINISH_LEFT[@]} thread(s)${FINISH_ESCALATE:+ and the hand-off to you} not finished; retrying later"; return 0
   fi
   retire_fix "$j" "$p"
   return 0
+}
+# abandon_threads <record> <patch> <json> <why>: give up what is left of a published fix
+abandon_threads() {
+  log "  $4; giving up on the unfinished threads of $(basename "$1")"
+  [[ -z $(jq -r '.escalate // ""' <<<"$3") ]] || notify normal "pr-autopilot: $(jq -r '"\(.repo)#\(.n)"' <<<"$3") needs you" \
+    "A saved fix asked for a human, but GitHub didn't accept the comment or label" "escalate $(basename "$1")"
+  retire_fix "$1" "$2"
 }
 # retire_fix <record> <patch>: the commits are published; keep the pair for the owner
 retire_fix() { [[ ${DRY_RUN:-0} == 1 ]] && { log "  DRY-RUN: would retire $(basename "$1")"; return 0; }; mkdir -p "$STATE/unpushed/done"; mv -f "$1" "$2" "$STATE/unpushed/done/"; rm -f "${1%.json}.tried"; }
@@ -3028,10 +3041,7 @@ replay_unpushed() { # [fix|sweep]: "fix" publishes only saved fixes (no PR opene
     [[ -n $(find "${j%.json}.tried" -mmin -360 2>/dev/null) ]] && continue   # its push failed <6h ago
     if [[ -n $(find "$j" -mmin +$((REPLAY_DAYS * 1440))) ]]; then
       if [[ $(jq -r '.threads_only // false' <<<"$out") == true ]]; then   # published long ago: not lost work
-        log "  giving up on the unfinished threads of $(basename "$j")"
-        [[ -z $(jq -r '.escalate // ""' <<<"$out") ]] || notify normal "pr-autopilot: $repo#$(jq -r .n <<<"$out") needs you" \
-          "A saved fix asked for a human, but GitHub didn't accept the comment or label" "escalate $(basename "$j")"
-        retire_fix "$j" "$p"; continue
+        abandon_threads "$j" "$p" "$out" "older than $REPLAY_DAYS days"; continue
       fi
       if [[ $kind == fix ]]; then shelve_unpushed "$j" "$p" "$repo" "older than $REPLAY_DAYS days"
       else shelve "older than $REPLAY_DAYS days"; fi

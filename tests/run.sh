@@ -1459,13 +1459,31 @@ esc() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=orig
   run() { down=$1; finish_fix r 1 b "{\"head\":\"a\",\"replayed\":true,\"escalate\":\"$3\",\"threads\":[]}" '{"needs_human":true}' 0 "$2"; echo "$? $FINISH_ESCALATE"; }
   run comment 1 ""; run label 2 comment; run "" 2 label; cat "$st/acts"; rm -rf "$st" )
 eq "fix replay: a failed comment or label is retried until both land" $'1 comment\n1 label\n0 \ncomment comment label label ' "$(esc)"
+# an unreadable thread is queued only if this fix had chosen it for resolving
+unsure() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=origin OWNER=o LABEL=autopilot GREP=grep
+  eval "$(sed -n '/^finish_fix() {/,/^}/p' "$SRC")"
+  log() { :; }; record_push() { :; }; git() { :; }; thread_moved() { return 2; }
+  pr='{"head":"a","threads":[{"id":"t1","seen":"x"},{"id":"t2","seen":"x"}]}'
+  finish_fix r 1 b "$pr" '{"fixed":["t2"]}' 1; echo "${FINISH_LEFT[*]-}"; rm -rf "$st" )
+eq "fix replay: a lookup failure doesn't turn an unaddressed thread into a resolution" "t2" "$(unsure)"
+# the bot's own needs-human label doesn't cancel what it still owes; stuck still does
+own() ( eval "$(sed -n '/^fix_pr_state() {/,/^}/p' "$SRC")"; OWNER=o LABEL=autopilot
+  gh() { jq -n --arg l "$lb" '{state:"OPEN",labels:[{name:"autopilot"},{name:$l}]}'; }
+  for lb in autopilot-needs-human autopilot-stuck; do
+    fix_pr_state r 1 >/dev/null; printf '%s' $?; fix_pr_state r 1 own >/dev/null; printf '%s ' $?
+  done )
+eq "fix replay: the bot's own hand-off label doesn't park its thread retry" "10 11 " "$(own)"
+# ledger replacements are made beside the ledgers
+tmpd() ( eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  has_=$(declare -f kilo_secret_snapshot | grep -c 'mktemp "$STATE/.kilo-'); echo "$has_" )
+eq "secrets: history and pending are replaced by a rename inside state/" "1" "$(tmpd)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
   # stuck protected unicode secret pushfail rewound reparked interrupted recover recover-replied
-  # recover-old base-merge base-merge-bad resolve-down recover-moved
+  # recover-old base-merge base-merge-bad resolve-down recover-moved threads-removed
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1513,6 +1531,7 @@ if declare -F replay_fix >/dev/null; then
       --arg base_sha "$base_sha" --arg engine opencode:x --argjson result "$result" --argjson threads "$threads" \
       '{kind:"fix", repo:$repo, n:$n, branch:$branch, head:$head, commit:$commit, base_sha:$base_sha,
         engine:$engine, result:$result, threads:$threads, cr_body_issues:""}' > "$STATE/unpushed/x.json"
+    [[ $mode == threads-removed ]] && { jq -c '.threads_only = true' "$STATE/unpushed/x.json" > "$root/t" && cp "$root/t" "$STATE/unpushed/x.json"; }
     case $mode in
       closed)      jq -n '{state:"CLOSED",labels:[{name:"autopilot"}]}' ;;
       merged)      jq -n '{state:"MERGED",labels:[{name:"autopilot"}]}' ;;
@@ -1621,6 +1640,8 @@ if declare -F replay_fix >/dev/null; then
      $'kept=[true,["t1","t2"]]\nwaiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t1 resolve t2 ' "$(fr resolve-down)"
   eq "fix replay: a thread with newer feedback is left for the next round" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t2 " "$(fr recover-moved)"
+  eq "fix replay: a threads-only record never pushes a fix that was taken off the branch" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=0 actions=" "$(fr threads-removed)"
   # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
   eq "fix replay: upstream .github changes from a base merge are not held against it" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"
