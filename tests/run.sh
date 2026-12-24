@@ -1434,13 +1434,38 @@ done
 ks() ( eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"; STATE=/nonexistent; mktemp() { return 1; }
   kilo_secret_snapshot observe; echo $? )
 eq "secrets: a snapshot that can't be saved is an error" "1" "$(ks)"
+# a run whose credential couldn't be recorded yields no result, even with usable output
+snaprun() ( d=$(mktemp -d); LOGS=$d AGENT_CFG=$d; mkdir "$d/opencode"; echo '{"permission":{"bash":{}}}' > "$d/opencode/opencode.json"
+  eval "$(sed -n '/^run_free() {/,/^}/p' "$SRC")"
+  log() { :; }; fail() { :; }; free_cmd() { :; }; agent_config() { :; }; free_result() { echo '{"done":true}'; }
+  free_step() { cat >/dev/null; return "$SNAP_RC"; }
+  out=$(run_free kilo:x "$d" '{}' t <<<p); echo "$? [$out]"; rm -rf "$d" )
+eq "secrets: run_free drops the result of a run whose credential wasn't recorded" "3 []" "$(snaprun)"
+# a dry run must not retire saved work
+dry() ( st=$(mktemp -d); STATE=$st HERE=$st DRY_RUN=1 REPLAY_DAYS=7; mkdir "$st/unpushed"
+  for f in replay_unpushed shelve_unpushed retire_fix; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
+  eval "$(grep '^retire_fix() ' "$SRC")"
+  log() { :; }; notify() { :; }; GREP=grep
+  echo '{"repo":"r","kind":"fix"}' > "$st/unpushed/a.json"; echo '{"repo":"r","kind":"fix","threads_only":true}' > "$st/unpushed/b.json"
+  touch "$st/unpushed/a.patch" "$st/unpushed/b.patch"; touch -d '30 days ago' "$st"/unpushed/*.json
+  replay_unpushed sweep; ls "$st/unpushed" | tr '\n' ' '; rm -rf "$st" )
+eq "replay: a dry run retires nothing" "a.json a.patch b.json b.patch " "$(dry)"
+# a failed hand-off stays owed: comment first, then the label
+esc() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=origin OWNER=o LABEL=autopilot; : > "$st/acts"
+  eval "$(sed -n '/^finish_fix() {/,/^}/p' "$SRC")"
+  log() { :; }; record_push() { :; }; safe_text() { :; }; git() { :; }
+  add_label() { printf 'label ' >> "$st/acts"; [[ $down != label ]]; }
+  gh() { printf 'comment ' >> "$st/acts"; [[ $down != comment ]]; }
+  run() { down=$1; finish_fix r 1 b "{\"head\":\"a\",\"replayed\":true,\"escalate\":\"$3\",\"threads\":[]}" '{"needs_human":true}' 0 "$2"; echo "$? $FINISH_ESCALATE"; }
+  run comment 1 ""; run label 2 comment; run "" 2 label; cat "$st/acts"; rm -rf "$st" )
+eq "fix replay: a failed comment or label is retried until both land" $'1 comment\n1 label\n0 \ncomment comment label label ' "$(esc)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
   # stuck protected unicode secret pushfail rewound reparked interrupted recover recover-replied
-  # recover-old base-merge base-merge-bad resolve-down
+  # recover-old base-merge base-merge-bad resolve-down recover-moved
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1473,10 +1498,11 @@ if declare -F replay_fix >/dev/null; then
     git -C "$wt" format-patch -q --stdout --diff-merges=first-parent HEAD^..HEAD > "$root/x.patch"
     git -C "$wt" checkout -q side; git -C "$wt" reset -q --hard "$head"
     git -C "$wt" remote add origin "$remote"; git -C "$wt" push -q origin side; git -C "$wt" fetch -q origin
+    [[ $mode == recover-moved ]] && threads=$(jq -c '.[0].seen = "2026-01-02T00:00:00Z"' <<<"$threads")
     case $mode in
       moved) git -C "$wt" checkout -q side; echo other >> "$wt/f"; git -C "$wt" commit -qam other
              git -C "$wt" push -q origin side; git -C "$wt" checkout -q --detach "$head"; git -C "$wt" fetch -q origin ;;
-      recover|recover-replied|recover-old) git -C "$wt" push -q origin "$fix:refs/heads/side"; git -C "$wt" fetch -q origin
+      recover|recover-replied|recover-old|recover-moved) git -C "$wt" push -q origin "$fix:refs/heads/side"; git -C "$wt" fetch -q origin
              git -C "$wt" checkout -q --detach "$fix" ;;
     esac
     # push_wt pushes https://github.com/$OWNER/r.git: send that to the local remote
@@ -1515,6 +1541,7 @@ if declare -F replay_fix >/dev/null; then
             recover-old) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
               {author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"},
               {author:{login:"coderabbitai"},body:"For clarity, still applies"}]}}}}' ;;
+            recover-moved) echo '{"data":{"node":{"comments":{"nodes":[{"author":{"login":"coderabbitai"},"createdAt":"2026-01-03T00:00:00Z","body":"new point"}]}}}}' ;;
             *) echo '{"data":{"node":{"comments":{"nodes":[]}}}}' ;;
           esac ;;
         *) return 0 ;;
@@ -1592,6 +1619,8 @@ if declare -F replay_fix >/dev/null; then
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr recover-old)"
   eq "fix replay: a failed resolve keeps the record and the retry finishes just the threads" \
      $'kept=[true,["t1","t2"]]\nwaiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t1 resolve t2 ' "$(fr resolve-down)"
+  eq "fix replay: a thread with newer feedback is left for the next round" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t2 " "$(fr recover-moved)"
   # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
   eq "fix replay: upstream .github changes from a base merge are not held against it" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"

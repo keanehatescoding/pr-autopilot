@@ -48,22 +48,24 @@ for p in autopilot.sh config.sh; do
   [[ $(git ls-files -v -- "$p") != [a-zS]* ]] ||
     die "$p is marked assume-unchanged or skip-worktree; clear it (git update-index --no-assume-unchanged --no-skip-worktree $p) first"
 done
+state() { systemctl --user show -p ActiveState --value "$SVC" 2>/dev/null || echo unknown; }
+idle() { local s; s=$(state); [[ $s == inactive || $s == failed ]] || { echo "install: $SVC is $s (a tick is running); try again after it" >&2; return 1; }; }
+# Hold the tick lock from here to exit: a tick, a rollback or another install overlapping this one
+# could save work, move HEAD or take the tag after it was checked.
+if [[ $mode != check ]]; then
+  mkdir -p state
+  exec 9>state/lock
+  flock -n 9 || die "a tick, another install or a sandbox run holds state/lock (a tick is running); try again after it"
+fi
+
 next=$(( $(git tag -l 'fix[0-9]*' | sed 's/^fix//' | /usr/bin/grep -E '^[0-9]+$' | sort -n | tail -1 || true) + 1 ))
 [[ $next -gt 1 ]] || die "no fixN tags yet; tag the current install first (git tag -a fixN -m ...)"
 tag=fix$next
-
-state() { systemctl --user show -p ActiveState --value "$SVC" 2>/dev/null || echo unknown; }
-idle() { local s; s=$(state); [[ $s == inactive || $s == failed ]] || { echo "install: $SVC is $s (a tick is running); try again after it" >&2; return 1; }; }
 
 if [[ $mode == rollback ]]; then
   git rev-parse -q --verify "refs/tags/$rollback" >/dev/null || die "no tag $rollback"
   [[ $(systemctl --user show -p ActiveState --value pr-autopilot.timer 2>/dev/null || echo unknown) == active ]] &&
     die "stop pr-autopilot.timer before a rollback: it restores config.sh too"
-  # Hold the tick lock from here to exit: a tick still running (or started by hand) could save work
-  # to state/unpushed after it was checked.
-  mkdir -p state
-  exec 9>state/lock
-  flock -n 9 || die "a tick or another sandbox run holds state/lock (a tick is running); try again after it"
   idle || exit 1
   if [[ -n $(find state/unpushed -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]]; then
     die "saved work is waiting in state/unpushed; let the bot replay it (new-PR work waits for a free work slot), or move it aside, before rolling back: an older executable cannot read the newer kilo secret history"
@@ -138,8 +140,8 @@ untracked=$(git ls-files --others --exclude-standard | head -5 | tr '\n' ' ')
 
 if [[ $mode != rollback ]]; then
   echo "install: running tests/run.sh on $cand"
-  tests/run.sh "$(realpath "$cand")" | tail -15 || die "tests failed; nothing installed"
-  [[ -x tests/install_test.sh ]] && { tests/install_test.sh | tail -10 || die "install tests failed; nothing installed"; }
+  tests/run.sh "$(realpath "$cand")" 9>&- | tail -15 || die "tests failed; nothing installed"
+  [[ -x tests/install_test.sh ]] && { tests/install_test.sh 9>&- | tail -10 || die "install tests failed; nothing installed"; }
 fi
 if [[ $mode == check ]]; then idle && echo "install: checks passed; it would install as $tag"; exit; fi
 

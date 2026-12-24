@@ -527,7 +527,7 @@ budget_ok() {
 # wall clock every 15s; a jump of more than 60s means we slept, so the run is killed.
 # rc = the command's, 124 on timeout, or 250 if it was stopped after a suspend.
 # If RUN_WATCH names a command, it is also run every 15s; when it succeeds the run is stopped (rc 251).
-SLEPT_RC=250 STUCK_RC=251
+SLEPT_RC=250 STUCK_RC=251 SNAP_RC=252   # SNAP: kilo's credential could not be recorded
 run_timed() {
   local limit=$1 pid w rc; shift
   timeout -k 15s "$limit" "$@" <&0 & pid=$!   # <&0: a background job would otherwise get /dev/null as stdin
@@ -1122,7 +1122,7 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
     agent_dirs "$ag" || return 1
     # remember credentials a run may refresh away; unrecorded ones could pass the publication guard
     if [[ $ag == kilo ]] && ! kilo_secret_snapshot observe; then
-      log "  couldn't record kilo's credentials; not starting it"; return 1
+      log "  couldn't record kilo's credentials; not starting it"; return "$SNAP_RC"
     fi
     if (( AGENT_LEARN )); then
       # Learning allows every host, so it must not hand an agent its real session history or
@@ -1369,7 +1369,7 @@ free_step() {
   local agent=${1%%:*} model=${1#*:} out=$3 rc err="${3%.jsonl}.err" tmp="${3%.jsonl}.err.tmp"
   free_cmd "$agent" "$model" "${5:-}" "${6:-}" || return 1
   if [[ $agent == agy ]]; then agy_grant "$2" || { log "  couldn't grant agy its directory; not starting it"; return 1; }; fi
-  { if [[ $agent == agy ]]; then jq -Rsc '{event: "user", message: {content: .}}'; else cat; fi; } | { sandbox_for "$2" "$agent" || { fail "sandbox setup failed for $out"; exit 1; }
+  { if [[ $agent == agy ]]; then jq -Rsc '{event: "user", message: {content: .}}'; else cat; fi; } | { sandbox_for "$2" "$agent" || { rc=$?; fail "sandbox setup failed for $out"; exit $(( rc == SNAP_RC ? rc : 1 )); }
     if [[ $agent == kilo ]]; then   # a login is not a model failure: probe first, bench instead of cooling
       local pr; kilo_login_probe; pr=$?
       # a caller that must know what THIS run's probe saw (selftest) names a result file
@@ -1389,7 +1389,7 @@ free_step() {
   # that appears and vanishes within the run is not observable from the host; generic patterns
   # still apply to it.
   if [[ $agent == kilo ]] && ! kilo_secret_snapshot observe; then
-    log "  couldn't record kilo's credentials after the run; discarding its result"; rc=1
+    log "  couldn't record kilo's credentials after the run; discarding its result"; rc=$SNAP_RC
   fi
   return $rc
 }
@@ -1412,6 +1412,7 @@ run_free() {
     printf '\n\n# Output\nWhen you are done, reply with ONLY a JSON object (no other text, no code fence) matching this JSON schema:\n%s\n' "$schema"; } |
     free_step "$spec" "$dir" "$out" "$FREE_TIMEOUT" "" "$schema"
   rc=$?
+  (( rc == SNAP_RC )) && return 3   # whatever it produced must not be published
   if (( rc == SLEPT_RC )); then   # not the agent's or the task's fault: no cooldown, no failed attempt
     log "  $agent stopped: the machine was suspended mid-run; the task is retried later"; return 3
   fi
@@ -1436,6 +1437,7 @@ run_free() {
     printf 'The harness denied your last tool call (%s). Do not retry it or work around it. Only these shell commands are allowed, one per call: %s. No web, browser or other tools outside the worktree. Continue the task from where you are. When done, reply with ONLY the JSON object described earlier.\n' "$denied" "$allowed" |
       free_step "$spec" "$dir" "$out" "${left}s" "$sid" "$schema"
     rc=$?
+    (( rc == SNAP_RC )) && return 3
     (( rc == SLEPT_RC )) && { log "  $agent stopped: the machine was suspended mid-run; the task is retried later"; return 3; }
   done
   if (( rc == 3 )) && [[ $agent == kilo && -f $KILO_LOGIN_MARK ]]; then
@@ -1484,6 +1486,7 @@ run_free() {
     printf 'Stop working now. Reply in English with ONLY a JSON object (no other text, no code fence) matching this JSON schema, describing what you did. Any edits you made are still in the worktree; for a pr result the harness commits them.\n%s\n' "$schema" |
       free_step "$spec" "$dir" "$out" "$FREE_NUDGE_TIMEOUT" "$sid" "$schema"
     rc=$?
+    (( rc == SNAP_RC )) && return 3
     if (( rc == SLEPT_RC )); then
       log "  $agent stopped: the machine was suspended mid-run; the task is retried later"; return 3
     fi
@@ -2139,7 +2142,7 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
                  and ((($l.author.login // "") | test($trusted)) or (($l.author.login // "") == $owner and ($l | isdecline | not)))
                  and ($l.createdAt > $dec[0].createdAt) and (.id | IN($reseen[]) | not)) as $reopen
               | select((.isResolved|not) or $reopen)
-              | {id, path, line, author:$f.author.login, body:($f.body | clean | .[0:2500]),
+              | {id, path, line, last_at:($l.createdAt // ""), author:$f.author.login, body:($f.body | clean | .[0:2500]),
                  reply:(if $reopen then [$cs[1:][] | "[\(if isdecline then "pr-autopilot (the bot)" else .author.login end)]: \(.body | clean)"] | join("\n\n") | .[0:2500]
                         else null end)}]
    }]' "$STATE/prs.raw.json"
@@ -2540,7 +2543,7 @@ save_fix_record() {
   fi
   (umask 077; jq -cn --arg repo "$1" --argjson n "$2" --arg branch "$3" --arg head "$head" \
     --arg commit "$commit" --arg base_sha "$base_sha" --arg engine "$ENGINE" --argjson result "$5" \
-    --argjson threads "$(jq -c '[.threads[]? | {id, path, reply:(.reply != null)}]' <<<"$4")" \
+    --argjson threads "$(jq -c '[.threads[]? | {id, path, reply:(.reply != null), seen:(.last_at // "")}]' <<<"$4")" \
     --arg cbi "$(jq -r '.cr_body_issues // ""' <<<"$4")" \
     '{kind:"fix", repo:$repo, n:$n, branch:$branch, head:$head, commit:$commit, base_sha:$base_sha,
       engine:$engine, result:$result, threads:$threads, cr_body_issues:$cbi}' > "$f") || { rm -f "$f"; return 1; }
@@ -2559,14 +2562,23 @@ thread_replied() {
   return 1
 }
 
+# thread_moved <thread-id> <time>: 0 = someone (not the bot) commented after <time>, 1 = not, 2 = unknown
+thread_moved() {
+  local body moved
+  body=$(gh api graphql -f id="$1" -f query='query($id:ID!){node(id:$id){... on PullRequestReviewThread{comments(last:100){nodes{author{login} createdAt body}}}}}' 2>/dev/null) || return 2
+  moved=$(jq -r --arg o "$OWNER" --arg t "$2" 'any(.data.node.comments.nodes[];
+      (.createdAt // "") > $t and ((.author.login == $o and (.body // "" | endswith("_(pr-autopilot)_"))) | not))' <<<"$body" 2>/dev/null) || return 2
+  [[ $moved == true ]]
+}
+
 # finish_fix <repo> <n> <branch> <pr-json> <result-json> <ahead> [recover]:
 # the steps after a fix commit is on the branch: record the push, reply to declined threads and
 # resolve the addressed ones, and save the bodyfix/reopened markers. recover=1 means a replay found
 # the commits already pushed, so a decline reply that is already on its thread is not posted twice.
 finish_fix() {
   local repo=$1 n=$2 branch=$3 pr=$4 out=$5 ahead=$6 recover=${7:-0}
-  local d=$WT_DIR cbi tid tpath reason touched tr from="$REMOTE/$branch"
-  FINISH_LEFT=()   # threads GitHub didn't let us finish; returns 1 if there are any
+  local d=$WT_DIR cbi tid tpath reason touched tr seen esc replayed from="$REMOTE/$branch"
+  FINISH_LEFT=() FINISH_ESCALATE=   # what GitHub didn't let us finish; returns 1 if anything
   # after an earlier push the branch tip is our own commit: diff from the head the fix started on
   (( recover )) && from=$(jq -r .head <<<"$pr")
   if (( ahead > 0 && recover != 2 )); then
@@ -2585,6 +2597,12 @@ finish_fix() {
   touched=$(git -C "$d" diff --name-only "$from" HEAD 2>/dev/null)
   while IFS=$'\t' read -r tid tpath; do
     [[ -z $tid ]] && continue
+    seen=$(jq -r --arg t "$tid" '.threads[] | select(.id == $t) | .seen // empty' <<<"$pr")
+    if [[ -n $seen ]]; then   # a replayed decision is old: newer feedback goes to the next fix round
+      thread_moved "$tid" "$seen"; tr=$?
+      (( tr == 0 )) && { log "  leaving thread $tid open: it has comments the fix didn't see"; continue; }
+      (( tr == 2 )) && { log "  leaving thread $tid open: couldn't read its comments"; FINISH_LEFT+=("$tid"); continue; }
+    fi
     reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
     if [[ -n $reason ]]; then
       local post=1 reply="Not applying this: $reason
@@ -2600,6 +2618,7 @@ _(pr-autopilot)_"
         safe_text "thread reply" "$repo#$n" "$reason" || continue
         gh api graphql -f id="$tid" -f body="$reply" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || { FINISH_LEFT+=("$tid"); continue; }
       fi
+    elif (( recover == 2 )); then :   # it was chosen for resolving the first time; later commits don't undo that
     elif (( ahead == 0 )); then continue
     else
       # "fixed" given: trust it. Missing (weaker models skip optional keys): fall back to the file.
@@ -2612,13 +2631,21 @@ _(pr-autopilot)_"
     gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}' >/dev/null || FINISH_LEFT+=("$tid")
   done < <(jq -r '.threads[] | [.id, (.path // "")] | @tsv' <<<"$pr")
 
-  if (( recover != 2 )) && [[ $(jq -r .needs_human <<<"$out") == true ]]; then
+  # what is left of a hand-off: "comment" (then the label), "label", or nothing
+  esc=; replayed=$(jq -r '.replayed // false' <<<"$pr")
+  if (( recover == 2 )); then esc=$(jq -r '.escalate // ""' <<<"$pr")
+  elif [[ $(jq -r .needs_human <<<"$out") == true ]]; then esc=comment; fi
+  if [[ $esc == comment ]]; then
     local msg; msg="pr-autopilot needs a human: $(jq -r '.needs_human_reason // ""' <<<"$out")"
     safe_text comment "$repo#$n" "$msg" || msg="pr-autopilot needs a human (reason withheld by the bot's secret scan; see its log)."
-    gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null
-    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")"
+    # a replay retries the comment before it labels: a parked PR is not replayed again
+    if gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null || [[ $replayed != true ]]; then esc=label; fi
   fi
-  (( ${#FINISH_LEFT[@]} == 0 ))
+  if [[ $esc == label ]]; then
+    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")" && esc=
+  fi
+  FINISH_ESCALATE=$esc
+  (( ${#FINISH_LEFT[@]} == 0 )) && [[ -z $FINISH_ESCALATE ]]
 }
 
 fix_pr() {
@@ -2891,6 +2918,7 @@ REPLAY_DAYS=7
 unpushed_count() { find "$STATE/unpushed" -maxdepth 1 -name '*.patch' 2>/dev/null | wc -l; }
 # shelve_unpushed <record> <patch> <repo> <why>: keep the files for the owner, stop replaying them
 shelve_unpushed() {
+  [[ ${DRY_RUN:-0} == 1 ]] && { log "  DRY-RUN: would shelve $(basename "$2"): $4"; return 0; }
   mkdir -p "$STATE/unpushed/stale"; mv -f "$1" "$2" "$STATE/unpushed/stale/"; rm -f "${1%.json}.tried"
   log "  not replaying $(basename "$2"): $4 (moved to state/unpushed/stale)"
   notify normal "pr-autopilot: saved work not published" "$3: $4. The commits are in $STATE/unpushed/stale/$(basename "$2")" "shelved $2"
@@ -2929,8 +2957,8 @@ replay_fix() {
   prep_worktree "$repo" "$branch" || { log "  worktree setup failed; retrying next tick"; return 0; }
   rh=$(git -C "$WT_DIR" rev-parse "$REMOTE/$branch" 2>/dev/null) || { touch "${j%.json}.tried"; return 0; }
   # what finish_fix needs from the PR as it was when the fix was made
-  pr=$(jq -c '{head, cr_body_issues:(.cr_body_issues // ""),
-    threads:[.threads[]? | {id, path, reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
+  pr=$(jq -c '{head, cr_body_issues:(.cr_body_issues // ""), replayed:true, escalate:(.escalate // ""),
+    threads:[.threads[]? | {id, path, seen:(.seen // ""), reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
   res=$(jq -c '.result // null' <<<"$out")
   # later commits don't matter once only threads are left
   if [[ $rh == "$commit" ]] || { [[ $only == true ]] && git -C "$WT_DIR" merge-base --is-ancestor "$commit" "$rh" 2>/dev/null; }; then
@@ -2970,15 +2998,15 @@ replay_fix() {
     shelve_unpushed "$j" "$p" "$repo" "the branch moved since the fix (now ${rh:0:8}, saved ${head:0:8})"; return 1
   fi
   if (( left )); then   # keep just the unfinished threads and retry in 6h; the record's age is kept
-    jq -c --args '.threads |= map(select(.id as $i | $ARGS.positional | index($i))) | .threads_only = true' \
-      "${FINISH_LEFT[@]}" < "$j" > "$j.tmp" && touch -r "$j" "$j.tmp" && mv -f "$j.tmp" "$j"
-    touch "${j%.json}.tried"; log "  ${#FINISH_LEFT[@]} thread(s) not finished; retrying later"; return 0
+    jq -c --arg e "$FINISH_ESCALATE" --args '.threads |= map(select(.id as $i | $ARGS.positional | index($i)))
+      | .threads_only = true | .escalate = $e' "${FINISH_LEFT[@]}" < "$j" > "$j.tmp" && touch -r "$j" "$j.tmp" && mv -f "$j.tmp" "$j"
+    touch "${j%.json}.tried"; log "  ${#FINISH_LEFT[@]} thread(s)${FINISH_ESCALATE:+ and the hand-off to you} not finished; retrying later"; return 0
   fi
   retire_fix "$j" "$p"
   return 0
 }
 # retire_fix <record> <patch>: the commits are published; keep the pair for the owner
-retire_fix() { mkdir -p "$STATE/unpushed/done"; mv -f "$1" "$2" "$STATE/unpushed/done/"; rm -f "${1%.json}.tried"; }
+retire_fix() { [[ ${DRY_RUN:-0} == 1 ]] && { log "  DRY-RUN: would retire $(basename "$1")"; return 0; }; mkdir -p "$STATE/unpushed/done"; mv -f "$1" "$2" "$STATE/unpushed/done/"; rm -f "${1%.json}.tried"; }
 
 replay_unpushed() { # [fix|sweep]: "fix" publishes only saved fixes (no PR opened, so no work slot needed);
                     # "sweep" publishes nothing. Both still retire expired and unreplayable records.
@@ -3000,7 +3028,10 @@ replay_unpushed() { # [fix|sweep]: "fix" publishes only saved fixes (no PR opene
     [[ -n $(find "${j%.json}.tried" -mmin -360 2>/dev/null) ]] && continue   # its push failed <6h ago
     if [[ -n $(find "$j" -mmin +$((REPLAY_DAYS * 1440))) ]]; then
       if [[ $(jq -r '.threads_only // false' <<<"$out") == true ]]; then   # published long ago: not lost work
-        log "  giving up on the unfinished threads of $(basename "$j")"; retire_fix "$j" "$p"; continue
+        log "  giving up on the unfinished threads of $(basename "$j")"
+        [[ -z $(jq -r '.escalate // ""' <<<"$out") ]] || notify normal "pr-autopilot: $repo#$(jq -r .n <<<"$out") needs you" \
+          "A saved fix asked for a human, but GitHub didn't accept the comment or label" "escalate $(basename "$j")"
+        retire_fix "$j" "$p"; continue
       fi
       if [[ $kind == fix ]]; then shelve_unpushed "$j" "$p" "$repo" "older than $REPLAY_DAYS days"
       else shelve "older than $REPLAY_DAYS days"; fi
