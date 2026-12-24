@@ -305,29 +305,28 @@ except Exception:
 # the profile's identity fields (not just exit 0 or model-list text) keeps a rejected value from
 # entering the permanent secret history.
 kilo_verify_grant() {
-  local src=$1 r="$AGENT_ROOT/kilo/data" t bin rc
+  local src=$1 r="$AGENT_ROOT/kilo/data" t bin
   [[ -f $src && ! -L $src ]] || return 1
   bin=$(command -v kilo) || return 1
   plain_path "$r" kilo-uts/production.keyring.sqlite && [[ -f $r/kilo-uts/production.keyring.sqlite ]] || return 1
-  t=$(mktemp -d) || return 1
-  chmod 700 "$t" || { rm -rf -- "$t"; return 1; }
-  mkdir -m700 -p "$t/data/kilo-uts" "$t/config" "$t/home" "$t/cache" || { rm -rf -- "$t"; return 1; }
-  chmod 700 "$t/data" || { rm -rf -- "$t"; return 1; }
-  if ! cp -p -- "$r/kilo-uts/production.keyring.sqlite" "$t/data/kilo-uts/" ||
-     ! cp -p -- "$src" "$t/data/kilo-uts/$(basename -- "$src")"; then
-    rm -rf -- "$t"; return 1
-  fi
-  if ( cd "$t" && env -i PATH="${PATH:-/usr/bin:/bin}" HOME="$t/home" \
+  (   # a subshell, so its traps remove the copy on any exit without touching the caller's
+  t=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$t"' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM HUP
+  chmod 700 "$t" && mkdir -m700 -p "$t/data/kilo-uts" "$t/config" "$t/home" "$t/cache" &&
+    chmod 700 "$t/data" &&
+    cp -p -- "$r/kilo-uts/production.keyring.sqlite" "$t/data/kilo-uts/" &&
+    cp -p -- "$src" "$t/data/kilo-uts/$(basename -- "$src")" || exit 1
+  cd "$t" && env -i PATH="${PATH:-/usr/bin:/bin}" HOME="$t/home" \
       XDG_DATA_HOME="$t/data" XDG_CONFIG_HOME="$t/config" XDG_CACHE_HOME="$t/cache" \
       XDG_STATE_HOME="$t/home/.local/state" KILO_ACCOUNT_BACKEND=file \
       DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 NO_UPDATE_NOTIFIER=1 TERM=dumb \
-      timeout "${KILO_VERIFY_TIMEOUT:-45}" "$bin" profile --json > "$t/out" 2>/dev/null ) &&
+      timeout "${KILO_VERIFY_TIMEOUT:-45}" "$bin" profile --json > "$t/out" 2>/dev/null &&
      jq -e 'type == "object"
             and (.name | type == "string" and length > 0)
             and (.email | type == "string" and test("^[^@[:space:]]+@[^@[:space:]]+$"))' \
-       "$t/out" >/dev/null 2>&1; then rc=0; else rc=1; fi
-  rm -rf -- "$t"
-  (( rc == 0 ))
+       "$t/out" >/dev/null 2>&1 || exit 1
+  )
 }
 # kilo_secret_values: the credential fields Kilo currently selects for the bot. Other .cred
 # records and the legacy auth.json are writable by the sandbox and have no verified provenance, so
@@ -2602,7 +2601,7 @@ finish_fix() {
   while IFS=$'\t' read -r tid tpath; do
     [[ -z $tid ]] && continue
     reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
-    # a threads-only retry: it was chosen the first time, and later commits don't undo that
+    # a threads-only retry: it was chosen the first time, and the branch tip is still the same
     if [[ -z $reason ]] && (( recover != 2 )); then
       (( ahead > 0 )) || continue
       # "fixed" given: trust it. Missing (weaker models skip optional keys): fall back to the file.
@@ -2965,15 +2964,13 @@ replay_fix() {
   pr=$(jq -c '{head, cr_body_issues:(.cr_body_issues // ""), replayed:true, escalate:(.escalate // ""),
     threads:[.threads[]? | {id, path, seen:(.seen // ""), reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
   res=$(jq -c '.result // null' <<<"$out")
-  # later commits don't matter once only threads are left
-  if [[ $rh == "$commit" ]] || { [[ $only == true ]] && git -C "$WT_DIR" merge-base --is-ancestor "$commit" "$rh" 2>/dev/null; }; then
-    # The push happened but the record was not finished (crash): do not push or reply twice.
+  if [[ $rh == "$commit" ]]; then    # The push happened but the record was not finished (crash): do not push or reply twice.
     ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD" 2>/dev/null) || ahead=1
     log "  its commits are already on $branch; finishing without pushing"
     how=1; [[ $only == true ]] && how=2
     finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" "$how" || left=1
-  elif [[ $only == true ]]; then   # it landed once; if it was taken off the branch, that stands
-    abandon_threads "$j" "$p" "$out" "the fix is no longer on $branch"; return 1
+  elif [[ $only == true ]]; then   # it landed once: never push again, and don't vouch for newer code
+    abandon_threads "$j" "$p" "$out" "$branch changed since the fix"; return 1
   elif [[ $rh == "$head" ]]; then
     if ! git -C "$WT_DIR" am -q --3way "$p" >/dev/null 2>&1; then
       git -C "$WT_DIR" am --abort 2>/dev/null; shelve_unpushed "$j" "$p" "$repo" "it no longer applies to $branch"; return 1
@@ -4325,8 +4322,8 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     sb=(); for a in "${SANDBOX[@]}"; do [[ $a == --new-session ]] || sb+=("$a"); done   # keep the terminal
     if (( $# > 1 )); then shift; "${sb[@]}" -- kilo "$@"; exit $?; fi
     echo "Starting kilo inside the bot's sandbox. Sign in with the account the bot should use"
-    echo "(open the link it shows in your browser), then quit kilo."
-    "${sb[@]}" -- kilo auth login
+    echo "(open the link it shows in your browser and enter its code)."
+    "${sb[@]}" -- kilo account login --device
     echo; echo "Checking the bot's kilo login..."
     if kilo_login_probe; then
       kilo_secret_snapshot

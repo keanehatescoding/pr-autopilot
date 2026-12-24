@@ -1477,13 +1477,21 @@ has "prompt: a replay's watermark covers only comments the agent was shown" \
 tmpd() ( eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
   has_=$(declare -f kilo_secret_snapshot | grep -c 'mktemp "$STATE/.kilo-'); echo "$has_" )
 eq "secrets: history and pending are replaced by a rename inside state/" "1" "$(tmpd)"
+has "cli: kilo-login uses the managed-account login" 'kilo account login --device' "$(sed -n '/kilo-login)/,/;;/p' "$SRC")"
+# a signal during verification leaves no copy of the grant behind
+vg() ( d=$(mktemp -d); AGENT_ROOT=$d/a; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$d/bin" "$d/tmp"
+  touch "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite" "$d/cred"
+  printf '#!/bin/sh\nkill -TERM "$PPID"\n' > "$d/bin/timeout"; printf '#!/bin/sh\n' > "$d/bin/kilo"; chmod 755 "$d/bin/"*
+  eval "$(sed -n '/^kilo_verify_grant() {/,/^}/p' "$SRC")"; plain_path() { :; }
+  PATH=$d/bin:$PATH TMPDIR=$d/tmp kilo_verify_grant "$d/cred"; echo "$? $(ls "$d/tmp" | wc -l)"; rm -rf "$d" )
+eq "secrets: a signal during verification removes the copied grant and keyring" "143 0" "$(vg)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
   # stuck protected unicode secret pushfail rewound reparked interrupted recover recover-replied
-  # recover-old base-merge base-merge-bad resolve-down recover-moved threads-removed
+  # recover-old base-merge base-merge-bad resolve-down recover-moved threads-removed resolve-later
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1553,7 +1561,7 @@ if declare -F replay_fix >/dev/null; then
           [[ ! -e $root/down ]] ;;
         *addPullRequestReviewThreadReply*) echo "reply $tid" >> "$root/actions"; echo '{}' ;;
         *"comments(last:100)"*) case $mode in
-            recover-replied|resolve-down) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
+            recover-replied|resolve-down|resolve-later) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
               {author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"},
               {author:{login:"coderabbitai"},body:"For clarity, still applies"},
               {author:{login:$o},body:"Not applying this: not a bug\n\n_(pr-autopilot)_"}]}}}}' ;;
@@ -1589,13 +1597,15 @@ if declare -F replay_fix >/dev/null; then
         "$(tr '\n' ' ' < "$root/actions")"
       rm -rf "$root"; return 0
     fi
-    [[ $mode == resolve-down ]] && touch "$root/down"
+    [[ $mode == resolve-* ]] && touch "$root/down"
     replay_unpushed >/dev/null 2>&1
-    if [[ $mode == resolve-down ]]; then
+    if [[ $mode == resolve-* ]]; then
       echo "kept=$(jq -c '[.threads_only, [.threads[].id]]' "$STATE/unpushed/x.json")"
       rm "$root/down"; : > "$root/actions"; touch -d '7 hours ago' "$STATE/unpushed/x.tried"
+      if [[ $mode == resolve-later ]]; then
       git -C "$wt" fetch -q origin; git -C "$wt" checkout -q --detach origin/side; echo later >> "$wt/f"
       git -C "$wt" commit -qam later; git -C "$wt" push -q origin HEAD:side
+      fi
       before=$(git --git-dir "$remote" rev-parse -q --verify side)
       replay_unpushed >/dev/null 2>&1
     fi
@@ -1642,6 +1652,8 @@ if declare -F replay_fix >/dev/null; then
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t2 " "$(fr recover-moved)"
   eq "fix replay: a threads-only record never pushes a fix that was taken off the branch" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=0 actions=notify threads " "$(fr threads-removed)"
+  eq "fix replay: after a later commit the retry resolves nothing and tells the owner" \
+     $'kept=[true,["t1","t2"]]\nwaiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=notify threads ' "$(fr resolve-later)"
   # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
   eq "fix replay: upstream .github changes from a base merge are not held against it" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"

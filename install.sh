@@ -46,7 +46,7 @@ esac
 # git skips a flagged file in diffs or in the commit, so an install would leave HEAD without it
 for p in autopilot.sh config.sh; do
   [[ $(git ls-files -v -- "$p") != [a-zS]* ]] ||
-    die "$p is marked assume-unchanged or skip-worktree; clear it (git update-index --no-assume-unchanged --no-skip-worktree $p) first"
+    die "$p is marked assume-unchanged or skip-worktree; clear it (git update-index --no-assume-unchanged $p; git update-index --no-skip-worktree $p) first"
 done
 state() { systemctl --user show -p ActiveState --value "$SVC" 2>/dev/null || echo unknown; }
 idle() { local s; s=$(state); [[ $s == inactive || $s == failed ]] || { echo "install: $SVC is $s (a tick is running); try again after it" >&2; return 1; }; }
