@@ -345,9 +345,9 @@ kilo_secret_values() {
 # permanent global matcher. The shape check prunes junk already in the history.
 kilo_secret_snapshot() { # [observe]: observe=record unverified active values around a Kilo run
   local observe=${1:-} h="$STATE/kilo-secret-history" p="$STATE/kilo-secret-pending" f vals v
-  local hist pend hist_new pend_new need
-  hist=$(mktemp) || return 0
-  pend=$(mktemp) || { rm -f -- "$hist"; return 0; }
+  local hist pend hist_new pend_new need rc=0
+  hist=$(mktemp) || return 1
+  pend=$(mktemp) || { rm -f -- "$hist"; return 1; }
   if [[ -f $h ]]; then kilo_secret_shape < "$h" | awk 'NF && !seen[$0]++' > "$hist"; fi
   if [[ -f $p ]]; then kilo_secret_shape < "$p" | awk 'NF && !seen[$0]++' > "$pend"; fi
   f=$(kilo_active_credential 2>/dev/null) || f=
@@ -358,7 +358,7 @@ kilo_secret_snapshot() { # [observe]: observe=record unverified active values ar
         while IFS= read -r v; do
           [[ -n $v ]] || continue
           command grep -qxF -- "$v" "$hist" || command grep -qxF -- "$v" "$pend" ||
-            printf '%s\n' "$v" >> "$pend"
+            printf '%s\n' "$v" >> "$pend" || rc=1
         done <<<"$vals"
       fi
       need=0
@@ -375,8 +375,7 @@ kilo_secret_snapshot() { # [observe]: observe=record unverified active values ar
     fi
   fi
   hist_new=$(mktemp) && pend_new=$(mktemp) || {
-    rm -f -- "$hist" "$pend" "${hist_new:-}" "${pend_new:-}"; return 0; }
-  local rc=0
+    rm -f -- "$hist" "$pend" "${hist_new:-}" "${pend_new:-}"; return 1; }
   if [[ -s $hist || -e $h ]]; then
     awk 'NF && !seen[$0]++' "$hist" > "$hist_new" &&
       chmod 600 "$hist_new" && mv -f -- "$hist_new" "$h" || rc=1
@@ -1121,7 +1120,10 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   elif [[ $ag == none ]]; then home="$STATE/scratch/home"; cache="$STATE/scratch/cache"; cfg=$AGENT_CFG; data="$STATE/scratch/data"
   else
     agent_dirs "$ag" || return 1
-    [[ $ag == kilo ]] && kilo_secret_snapshot observe   # remember credentials a run may refresh away
+    # remember credentials a run may refresh away; unrecorded ones could pass the publication guard
+    if [[ $ag == kilo ]] && ! kilo_secret_snapshot observe; then
+      log "  couldn't record kilo's credentials; not starting it"; return 1
+    fi
     if (( AGENT_LEARN )); then
       # Learning allows every host, so it must not hand an agent its real session history or
       # writable production state: a scratch home/cache/data with only the login material copied.
@@ -1386,7 +1388,9 @@ free_step() {
   # A credential that first appears during the run (and stays) must still reach the guard. One
   # that appears and vanishes within the run is not observable from the host; generic patterns
   # still apply to it.
-  [[ $agent == kilo ]] && kilo_secret_snapshot observe
+  if [[ $agent == kilo ]] && ! kilo_secret_snapshot observe; then
+    log "  couldn't record kilo's credentials after the run; discarding its result"; rc=1
+  fi
   return $rc
 }
 
@@ -2561,8 +2565,11 @@ thread_replied() {
 # the commits already pushed, so a decline reply that is already on its thread is not posted twice.
 finish_fix() {
   local repo=$1 n=$2 branch=$3 pr=$4 out=$5 ahead=$6 recover=${7:-0}
-  local d=$WT_DIR cbi tid tpath reason touched tr
-  if (( ahead > 0 )); then
+  local d=$WT_DIR cbi tid tpath reason touched tr from="$REMOTE/$branch"
+  FINISH_LEFT=()   # threads GitHub didn't let us finish; returns 1 if there are any
+  # after an earlier push the branch tip is our own commit: diff from the head the fix started on
+  (( recover )) && from=$(jq -r .head <<<"$pr")
+  if (( ahead > 0 && recover != 2 )); then
     (( recover )) || log "  pushed $ahead commit(s)"
     record_push "$repo#$n"
   fi
@@ -2570,12 +2577,12 @@ finish_fix() {
   cbi=$(jq -r '.cr_body_issues // ""' <<<"$pr")
   # This round's answer stands: reopened threads aren't reopened again, and the non-thread findings
   # of this commit aren't sent again once a fix commit is pushed (a new commit gets a new CodeRabbit review).
-  jq -r '.threads[] | select(.reply) | .id' <<<"$pr" >> "$STATE/reopened/$repo-$n"
-  (( ahead > 0 )) && [[ -n $cbi ]] && jq -r .head <<<"$pr" > "$STATE/bodyfix/$repo-$n"
+  (( recover == 2 )) || jq -r '.threads[] | select(.reply) | .id' <<<"$pr" >> "$STATE/reopened/$repo-$n"
+  (( ahead > 0 && recover != 2 )) && [[ -n $cbi ]] && jq -r .head <<<"$pr" > "$STATE/bodyfix/$repo-$n"
   # Reply to declined threads and resolve them. Resolve the others only if a change was pushed and
   # the thread was addressed: listed in "fixed", or its file changed. Resolving every thread hid
   # the ones an agent skipped.
-  touched=$(git -C "$d" diff --name-only "$REMOTE/$branch" HEAD 2>/dev/null)
+  touched=$(git -C "$d" diff --name-only "$from" HEAD 2>/dev/null)
   while IFS=$'\t' read -r tid tpath; do
     [[ -z $tid ]] && continue
     reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
@@ -2586,12 +2593,12 @@ _(pr-autopilot)_"
       if (( recover )); then
         thread_replied "$tid" "$reply"; tr=$?
         # couldn't check: neither post (it may be a duplicate) nor resolve (it may be unanswered)
-        (( tr == 2 )) && { log "  leaving thread $tid open: couldn't check whether the reply is there"; continue; }
+        (( tr == 2 )) && { log "  leaving thread $tid open: couldn't check whether the reply is there"; FINISH_LEFT+=("$tid"); continue; }
         (( tr == 0 )) && { post=0; log "  not replying to thread $tid again (the reply is there)"; }
       fi
       if (( post )); then
         safe_text "thread reply" "$repo#$n" "$reason" || continue
-        gh api graphql -f id="$tid" -f body="$reply" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || continue
+        gh api graphql -f id="$tid" -f body="$reply" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || { FINISH_LEFT+=("$tid"); continue; }
       fi
     elif (( ahead == 0 )); then continue
     else
@@ -2602,15 +2609,16 @@ _(pr-autopilot)_"
         *) log "  leaving the thread on $tpath open: the agent did not list it as fixed"; continue ;;
       esac
     fi
-    gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}' >/dev/null
+    gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}' >/dev/null || FINISH_LEFT+=("$tid")
   done < <(jq -r '.threads[] | [.id, (.path // "")] | @tsv' <<<"$pr")
 
-  if [[ $(jq -r .needs_human <<<"$out") == true ]]; then
+  if (( recover != 2 )) && [[ $(jq -r .needs_human <<<"$out") == true ]]; then
     local msg; msg="pr-autopilot needs a human: $(jq -r '.needs_human_reason // ""' <<<"$out")"
     safe_text comment "$repo#$n" "$msg" || msg="pr-autopilot needs a human (reason withheld by the bot's secret scan; see its log)."
     gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null
     add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")"
   fi
+  (( ${#FINISH_LEFT[@]} == 0 ))
 }
 
 fix_pr() {
@@ -2904,13 +2912,17 @@ fix_pr_state() {
 # bot's, and the branch must be where the fix left it: if it moved, shelf it; never rebase it.
 # 0 = it did work (or backed off), 1 = nothing happened.
 replay_fix() {
-  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot reason
+  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot reason how only left=0
   repo=$(jq -r .repo <<<"$out"); n=$(jq -r .n <<<"$out"); branch=$(jq -r .branch <<<"$out")
   head=$(jq -r .head <<<"$out"); commit=$(jq -r .commit <<<"$out")
+  only=$(jq -r '.threads_only // false' <<<"$out")   # pushed already; some threads still unfinished
   # a failed lookup is not a verdict on the PR: keep the work and try again in 6h
   reason=$(fix_pr_state "$repo" "$n"); rc=$?
   if (( rc == 2 )); then touch "${j%.json}.tried"; return 0; fi
-  if (( rc == 1 )); then shelve_unpushed "$j" "$p" "$repo" "$reason"; return 1; fi
+  if (( rc == 1 )); then
+    [[ $only == true ]] && { log "  $repo#$n: $reason; leaving its remaining threads"; retire_fix "$j" "$p"; return 1; }
+    shelve_unpushed "$j" "$p" "$repo" "$reason"; return 1
+  fi
   log "finishing the saved fix for $repo#$n"
   ENGINE=$(jq -r '.engine // "unknown:unknown"' <<<"$out"); set_attribution
   [[ $DRY_RUN == 1 ]] && { log "  DRY-RUN: would apply $(basename "$p") and finish the fix"; return 0; }
@@ -2920,10 +2932,13 @@ replay_fix() {
   pr=$(jq -c '{head, cr_body_issues:(.cr_body_issues // ""),
     threads:[.threads[]? | {id, path, reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
   res=$(jq -c '.result // null' <<<"$out")
-  if [[ $rh == "$commit" ]]; then    # The push happened but the record was not finished (crash): do not push or reply twice.
+  # later commits don't matter once only threads are left
+  if [[ $rh == "$commit" ]] || { [[ $only == true ]] && git -C "$WT_DIR" merge-base --is-ancestor "$commit" "$rh" 2>/dev/null; }; then
+    # The push happened but the record was not finished (crash): do not push or reply twice.
     ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD" 2>/dev/null) || ahead=1
     log "  its commits are already on $branch; finishing without pushing"
-    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" 1
+    how=1; [[ $only == true ]] && how=2
+    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" "$how" || left=1
   elif [[ $rh == "$head" ]]; then
     if ! git -C "$WT_DIR" am -q --3way "$p" >/dev/null 2>&1; then
       git -C "$WT_DIR" am --abort 2>/dev/null; shelve_unpushed "$j" "$p" "$repo" "it no longer applies to $branch"; return 1
@@ -2950,13 +2965,20 @@ replay_fix() {
       add_label "$repo" "$n" "$LABEL-needs-human" "a replayed fix looked like it contained a credential"
       return 0
     fi
-    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead"
+    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" || left=1
   else
     shelve_unpushed "$j" "$p" "$repo" "the branch moved since the fix (now ${rh:0:8}, saved ${head:0:8})"; return 1
   fi
-  mkdir -p "$STATE/unpushed/done"; mv -f "$j" "$p" "$STATE/unpushed/done/"; rm -f "${j%.json}.tried"
+  if (( left )); then   # keep just the unfinished threads and retry in 6h; the record's age is kept
+    jq -c --args '.threads |= map(select(.id as $i | $ARGS.positional | index($i))) | .threads_only = true' \
+      "${FINISH_LEFT[@]}" < "$j" > "$j.tmp" && touch -r "$j" "$j.tmp" && mv -f "$j.tmp" "$j"
+    touch "${j%.json}.tried"; log "  ${#FINISH_LEFT[@]} thread(s) not finished; retrying later"; return 0
+  fi
+  retire_fix "$j" "$p"
   return 0
 }
+# retire_fix <record> <patch>: the commits are published; keep the pair for the owner
+retire_fix() { mkdir -p "$STATE/unpushed/done"; mv -f "$1" "$2" "$STATE/unpushed/done/"; rm -f "${1%.json}.tried"; }
 
 replay_unpushed() { # [fix|sweep]: "fix" publishes only saved fixes (no PR opened, so no work slot needed);
                     # "sweep" publishes nothing. Both still retire expired and unreplayable records.
@@ -2977,6 +2999,9 @@ replay_unpushed() { # [fix|sweep]: "fix" publishes only saved fixes (no PR opene
     out=$(cat "$j"); repo=$(jq -r .repo <<<"$out"); kind=$(jq -r '.kind // "discovery"' <<<"$out")
     [[ -n $(find "${j%.json}.tried" -mmin -360 2>/dev/null) ]] && continue   # its push failed <6h ago
     if [[ -n $(find "$j" -mmin +$((REPLAY_DAYS * 1440))) ]]; then
+      if [[ $(jq -r '.threads_only // false' <<<"$out") == true ]]; then   # published long ago: not lost work
+        log "  giving up on the unfinished threads of $(basename "$j")"; retire_fix "$j" "$p"; continue
+      fi
       if [[ $kind == fix ]]; then shelve_unpushed "$j" "$p" "$repo" "older than $REPLAY_DAYS days"
       else shelve "older than $REPLAY_DAYS days"; fi
       continue
@@ -4195,6 +4220,8 @@ lock_cli() { # a CLI command that builds sandboxes shares the agents' dirs with 
   pair_unchanged || { echo "autopilot.sh or config.sh changed while this command was starting; run it again"; exit 1; }
   TICK_LOCKED=1
 }
+# refuse_paused [message]: PAUSE stops commands that start an agent too (the logins stay, for recovery)
+refuse_paused() { [[ ! -e $HERE/PAUSE ]] || { echo "PAUSE file present: ${1:-not starting any agent} (rm PAUSE to resume)"; exit 1; }; }
 # model_refresh <command...>: listing models can start an agy sandbox, which resets agy's shared
 # home. A tick (or a locked CLI command) already serializes that; anything else takes the tick lock
 # just around the refresh, or runs on the cached list (no listing) when a tick is running.
@@ -4210,17 +4237,15 @@ main() {
 trap 'cleanup_claude_cfg; [[ -z ${TICK_LOCKED:-} ]] || kilo_secret_pending_cleanup' EXIT
 case "${1:-tick}" in
   tick)   tick ;;
-  usage)  lock_cli; probe_usage | jq . ;;
-  selftest) lock_cli; selftest ;;
-  learn-hosts) lock_cli
-    [[ ! -e $HERE/PAUSE ]] || { echo "PAUSE file present: not starting any agent (rm PAUSE to resume)"; exit 1; }
-    learn_hosts ;;
+  usage)  lock_cli; refuse_paused; probe_usage | jq . ;;
+  selftest) lock_cli; refuse_paused; selftest ;;
+  learn-hosts) lock_cli; refuse_paused; learn_hosts ;;
   status) show_status ;;
   doctor) doctor ;;
   version) bot_version ;;
   models) [[ ! -e $HERE/PAUSE ]] || { echo "PAUSE file present: not listing models (rm PAUSE to resume)"; exit 1; }; lock_cli; show_models ;;
   trial)  # trial [agent:model ...|all|new]: try free models on the trial task now (free; no Claude)
-    lock_cli; shift; case ${1:-new} in
+    lock_cli; refuse_paused; shift; case ${1:-new} in
       all) mapfile -t specs < <(list_free_models) ;;
       new) mapfile -t specs < <(trial_candidates) ;;
       *)   specs=("$@") ;;
@@ -4273,6 +4298,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     agent_dirs vibe && agent_reset_recover vibe || { echo "Vibe's home has an unfinished reset ($AGENT_ROOT/vibe/.keep*); nothing saved."; exit 1; }
     f="$AGENT_ROOT/vibe/home/.vibe/.env"; mkdir -p "${f%/*}"
     (umask 077; printf 'MISTRAL_API_KEY=%s\n' "$tok" > "$f.new") && mv "$f.new" "$f"; unset tok
+    refuse_paused "the key is saved to $f but not tested"
     echo "Saved to $f (only you and the bot's sandbox can read it). Testing it inside the sandbox (one tiny call)..."
     t="$STATE/vibe-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
     agent_config; sandbox_for "$t" vibe || { echo "sandbox setup failed"; exit 1; }
@@ -4286,7 +4312,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     (umask 077; printf '%s' "$tok" > "$CLAUDE_TOKEN_FILE.new") && mv "$CLAUDE_TOKEN_FILE.new" "$CLAUDE_TOKEN_FILE"; unset tok
     echo "Saved to $CLAUDE_TOKEN_FILE (only you can read it). Testing it inside the sandbox (one tiny Haiku call)..."
     t="$STATE/tokentest"; rm -rf "$t"; mkdir -p "$t"; git -C "$t" init -q
-    lock_cli; sandbox_for "$t" claude || { echo "sandbox setup failed"; exit 1; }
+    lock_cli; refuse_paused "the token is saved but not tested"; sandbox_for "$t" claude || { echo "sandbox setup failed"; exit 1; }
     u=$(echo "Reply with just: ok" | timeout 120 "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" claude -p --model haiku --max-turns 1 \
           --output-format stream-json --verbose --tools "" "${CLAUDE_COMMON[@]}" 3<"$CLAUDE_TOKEN_FILE" 2>&1 | tee "$LOGS/tokentest.jsonl" | parse_rate)
     cleanup_claude_cfg

@@ -1416,13 +1416,31 @@ pm() ( st=$(mktemp -d); STATE=$st; HERE=$st; FREE_SKIP=(); unset MODELS_CACHED_O
   agy_models() { echo started >> "$st/started"; }; timeout() { echo started >> "$st/started"; }
   list_free_models; [[ -e $st/started ]] && echo started; rm -rf "$st" )
 eq "cli: PAUSE leaves model listing on the cache" "kilo:x:free" "$(pm)"
+# a threads-only retry repeats no side effects, keeps the file fallback, and reports what is left
+ft() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=origin OWNER=o LABEL=autopilot; : > "$st/acts"
+  eval "$(sed -n '/^finish_fix() {/,/^}/p' "$SRC")"
+  log() { :; }; record_push() { printf 'push ' >> "$st/acts"; }; add_label() { :; }; safe_text() { :; }
+  git() { [[ "$*" == *"--name-only abc HEAD"* ]] && echo f.sh; }
+  gh() { case "$*" in *resolveReviewThread*) printf 'resolve ' >> "$st/acts"; [[ -z $down ]];; *) printf 'other ' >> "$st/acts";; esac; }
+  pr='{"head":"abc","threads":[{"id":"t1","path":"f.sh","reply":"reopened"}]}'
+  for down in "" 1; do finish_fix r 1 b "$pr" '{"needs_human":true}' 1 2; echo "$? ${FINISH_LEFT[*]-}"; done
+  cat "$st/acts"; [[ -e $st/reopened/r-1 ]] && echo reopened; rm -rf "$st" )
+eq "fix replay: a threads-only retry redoes nothing else and reports failures" $'0 \n1 t1\nresolve resolve ' "$(ft)"
+# PAUSE stops every command that starts an agent
+for c in usage selftest learn-hosts trial; do
+  has "cli: PAUSE stops $c" 'refuse_paused' "$(grep -E -A1 "^ +$c\)" "$SRC")"
+done
+# kilo must not start when its credential can't be recorded
+ks() ( eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"; STATE=/nonexistent; mktemp() { return 1; }
+  kilo_secret_snapshot observe; echo $? )
+eq "secrets: a snapshot that can't be saved is an error" "1" "$(ks)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
   # stuck protected unicode secret pushfail rewound reparked interrupted recover recover-replied
-  # recover-old base-merge base-merge-bad
+  # recover-old base-merge base-merge-bad resolve-down
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1486,10 +1504,11 @@ if declare -F replay_fix >/dev/null; then
             c=$(cat "$root/views" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "$root/views"
             if (( c >= 2 )); then jq -n '{state:"OPEN",labels:[{name:"autopilot"},{name:"autopilot-needs-human"}]}'; else cat "$root/pr.json"; fi
           else cat "$root/pr.json"; fi ;;
-        *resolveReviewThread*) echo "resolve $tid" >> "$root/actions"; echo '{}' ;;
+        *resolveReviewThread*) echo "resolve $tid" >> "$root/actions"; echo '{}'
+          [[ ! -e $root/down ]] ;;
         *addPullRequestReviewThreadReply*) echo "reply $tid" >> "$root/actions"; echo '{}' ;;
         *"comments(last:100)"*) case $mode in
-            recover-replied) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
+            recover-replied|resolve-down) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
               {author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"},
               {author:{login:"coderabbitai"},body:"For clarity, still applies"},
               {author:{login:$o},body:"Not applying this: not a bug\n\n_(pr-autopilot)_"}]}}}}' ;;
@@ -1524,7 +1543,16 @@ if declare -F replay_fix >/dev/null; then
         "$(tr '\n' ' ' < "$root/actions")"
       rm -rf "$root"; return 0
     fi
+    [[ $mode == resolve-down ]] && touch "$root/down"
     replay_unpushed >/dev/null 2>&1
+    if [[ $mode == resolve-down ]]; then
+      echo "kept=$(jq -c '[.threads_only, [.threads[].id]]' "$STATE/unpushed/x.json")"
+      rm "$root/down"; : > "$root/actions"; touch -d '7 hours ago' "$STATE/unpushed/x.tried"
+      git -C "$wt" fetch -q origin; git -C "$wt" checkout -q --detach origin/side; echo later >> "$wt/f"
+      git -C "$wt" commit -qam later; git -C "$wt" push -q origin HEAD:side
+      before=$(git --git-dir "$remote" rev-parse -q --verify side)
+      replay_unpushed >/dev/null 2>&1
+    fi
     after=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
     printf 'waiting=%s patches=%s done=%s stale=%s blocked=%s tried=%s pushed=%s grades=%s actions=%s\n' \
       "$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l)" "$(ls "$STATE/unpushed"/*.patch 2>/dev/null | wc -l)" \
@@ -1562,6 +1590,8 @@ if declare -F replay_fix >/dev/null; then
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t1 resolve t2 " "$(fr recover-replied)"
   eq "fix replay: an earlier decline on a reopened thread is not this fix's reply" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr recover-old)"
+  eq "fix replay: a failed resolve keeps the record and the retry finishes just the threads" \
+     $'kept=[true,["t1","t2"]]\nwaiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t1 resolve t2 ' "$(fr resolve-down)"
   # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
   eq "fix replay: upstream .github changes from a base merge are not held against it" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"
@@ -1689,7 +1719,7 @@ eq "host git: only https/file transports" "1" "$(grep -c 'GIT_ALLOW_PROTOCOL=htt
 eq "prompt fence: PR title is sanitized and inside the data block" "2" \
   "$(grep -cE 'title_safe=|PR title \(untrusted\)' "$SRC")"
 eq "declined threads: never resolved when the reply failed" "1" \
-  "$(grep -c 'addPullRequestReviewThreadReply.*|| continue' "$SRC")"
+  "$(grep -c 'addPullRequestReviewThreadReply.*|| { FINISH_LEFT+=("$tid"); continue; }' "$SRC")"
 eq "discovery branches: second-level names cannot collide in a minute" "2" \
   "$(grep -c 'date +%Y%m%d-%H%M%S' "$SRC")"
 eq "status: repo names are matched literally" "2" "$(grep -c 'GREP -qxF -- "$r"' "$SRC")"
