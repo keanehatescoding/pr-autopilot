@@ -265,7 +265,7 @@ for line in sys.stdin:
     if ok(v): print(v)
 '
   else
-    command grep -E '^(kilo_[A-Za-z0-9_-]{40,100}={0,2}|MIGH[A-Za-z0-9_-]{170,190})$' || true
+    command grep -E '^(kilo_[A-Za-z0-9_-]{40,100}={0,2}|MIGH[A-Za-z0-9_-]{170,190})$' || (( $? == 1 ))   # no match is fine, an error is not
   fi
 }
 # kilo_credential_values: grant fields from one .cred record that have the credential shape.
@@ -347,8 +347,11 @@ kilo_secret_snapshot() { # [observe]: observe=record unverified active values ar
   local hist pend hist_new pend_new need rc=0
   hist=$(mktemp) || return 1
   pend=$(mktemp) || { rm -f -- "$hist"; return 1; }
-  if [[ -f $h ]]; then kilo_secret_shape < "$h" | awk 'NF && !seen[$0]++' > "$hist"; fi
-  if [[ -f $p ]]; then kilo_secret_shape < "$p" | awk 'NF && !seen[$0]++' > "$pend"; fi
+  # a short copy would replace the ledger below and drop credentials from the publication guard
+  if { [[ -f $h ]] && ! kilo_secret_shape < "$h" | awk 'NF && !seen[$0]++' > "$hist"; } ||
+     { [[ -f $p ]] && ! kilo_secret_shape < "$p" | awk 'NF && !seen[$0]++' > "$pend"; }; then
+    rm -f -- "$hist" "$pend"; return 1
+  fi
   f=$(kilo_active_credential 2>/dev/null) || f=
   if [[ -n $f ]]; then
     vals=$(kilo_credential_values "$f" | awk 'NF && !seen[$0]++')
@@ -398,7 +401,7 @@ kilo_secret_snapshot() { # [observe]: observe=record unverified active values ar
 # then drop them so an unverified or agent-written value cannot block unrelated later posts.
 kilo_secret_pending_cleanup() {
   local p="$STATE/kilo-secret-pending"
-  [[ -e $p ]] || return 0
+  [[ ${DRY_RUN:-0} != 1 && -e $p ]] || return 0
   [[ -n $(find "$STATE/unpushed" "$STATE/prs-pending" -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]] && return 0
   rm -f -- "$p"
 }

@@ -1492,6 +1492,17 @@ vg() ( d=$(mktemp -d); AGENT_ROOT=$d/a; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts
   eval "$(sed -n '/^kilo_verify_grant() {/,/^}/p' "$SRC")"; plain_path() { :; }
   PATH=$d/bin:$PATH TMPDIR=$d/tmp kilo_verify_grant "$d/cred"; echo "$? $(ls "$d/tmp" | wc -l)"; rm -rf "$d" )
 eq "secrets: a signal during verification removes the copied grant and keyring" "143 0" "$(vg)"
+# a failed copy of a ledger must not replace it
+sc() ( set -o pipefail; d=$(mktemp -d); STATE=$d; echo old > "$d/kilo-secret-history"; echo p > "$d/kilo-secret-pending"
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"; kilo_active_credential() { return 1; }
+  for bad in history pending; do
+    kilo_secret_shape() { local v; read -r v; [[ ($bad == history && $v == old) || ($bad == pending && $v == p) ]] && return 2; echo "$v"; }
+    kilo_secret_snapshot; printf '%s ' "$?" "$(cat "$d/kilo-secret-history")" "$(cat "$d/kilo-secret-pending")"
+  done; rm -rf "$d" )
+eq "secrets: a ledger that can't be copied is left as it was" "1 old p 1 old p " "$(sc)"
+pc() ( d=$(mktemp -d); STATE=$d DRY_RUN=1; touch "$d/kilo-secret-pending"
+  eval "$(sed -n '/^kilo_secret_pending_cleanup() {/,/^}/p' "$SRC")"; kilo_secret_pending_cleanup; ls "$d"; rm -rf "$d" )
+eq "secrets: a dry run keeps the pending credentials" "kilo-secret-pending" "$(pc)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
