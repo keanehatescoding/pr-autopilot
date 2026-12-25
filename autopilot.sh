@@ -6,7 +6,7 @@
 # Design rule: everything that is just waiting/checking is plain shell + gh (free).
 # Claude is only started when there is real work AND the plan has room (it is also used interactively).
 #
-# Usage: autopilot.sh [tick|status|doctor|version|models|trial|usage|selftest|notify-test|set-claude-token|agy-login|set-mistral-key|migrate-agents]      DRY_RUN=1 autopilot.sh tick
+# Usage: autopilot.sh [tick|status|doctor|version|models|trial|usage|selftest|learn-hosts|notify-test|set-claude-token|agy-login|set-mistral-key|migrate-agents]      DRY_RUN=1 autopilot.sh tick
 set -uo pipefail
 # State and transcripts contain full tool output from private repos: never create them
 # world-readable, even when the invoking shell has a permissive umask (push_wt/park_pr only
@@ -16,6 +16,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ~/Projects/pr-autopilot is a git repo itself: git run in a bot-made repo under state/ or repos/ must never fall
 # back to it (e.g. if a throwaway git init failed). Sandboxed agents never see it (--clearenv, /home tmpfs).
 export GIT_CEILING_DIRECTORIES="$HERE"
+# An install or rollback replaces this script and config.sh one at a time, without waiting for commands
+# that are still starting up. Remember which files this process loaded; whoever takes the lock checks.
+SELF=$HERE/${BASH_SOURCE[0]##*/}
+# fd 255 is bash's open handle on the running script, so it names the version actually being run
+if [[ ${BASH_SOURCE[0]} == "$0" && -e /proc/$$/fd/255 ]]; then SELF_ID=$(stat -L -c %d:%i /proc/$$/fd/255)
+else SELF_ID=$(stat -L -c %d:%i "$SELF"); fi
+config_id() { stat -L -c %d:%i:%y "$HERE/config.sh" 2>/dev/null; }
+CONFIG_ID=$(config_id)   # before sourcing: a swap during the read must count as a change
+pair_unchanged() { [[ $(stat -L -c %d:%i "$SELF" 2>/dev/null) == "$SELF_ID" && $(config_id) == "$CONFIG_ID" ]]; }
 # shellcheck source=config.sh
 source "$HERE/config.sh"
 
@@ -146,34 +155,255 @@ known_secrets() { # one per line; never logged
     for f in "$HOME"/.local/share/{opencode,kilo}/auth.json "$HOME/.claude/.credentials.json"; do
       [[ -f $f ]] && jq -r '.. | strings' "$f" 2>/dev/null
     done
+    # the bot's own kilo account store (file backend): the history keeps values the service has
+    # confirmed, and pending keeps values observed around an active run until they are promoted or
+    # no saved publication needs them. The writable selected .cred record is never read directly:
+    # a rejected or agent-written value there must not block unrelated posts.
+    [[ -f $STATE/kilo-secret-history ]] && kilo_secret_shape < "$STATE/kilo-secret-history"
+    [[ -f $STATE/kilo-secret-pending ]] && kilo_secret_shape < "$STATE/kilo-secret-pending"
     [[ -f $CLAUDE_TOKEN_FILE ]] && cat "$CLAUDE_TOKEN_FILE"; echo
     [[ -f $NTFY_TOPIC_FILE ]] && head -n 1 "$NTFY_TOPIC_FILE" 2>/dev/null; echo
     [[ -f $NTFY_AUTH_FILE ]] && sed -nE 's/^[Aa]uthorization:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+//p' "$NTFY_AUTH_FILE" 2>/dev/null; echo
-    # the bot's own Mistral key: sandboxed agents can read it, and it has no prefix SECRET_RE knows
-    if [[ -f $AGENT_ROOT/vibe/home/.vibe/.env ]]; then
+    # the bot's own Mistral key: sandboxed agents can read it, and it has no prefix SECRET_RE knows.
+    # A reset can move the live .env into .keep/.keep.stale-* while a saved reply still depends on
+    # the key being known, so read every copy. A copy contributes only a key-shaped MISTRAL_API_KEY:
+    # the agent can write anything into that file, and a copy outlives any fix to the live one.
+    local only
+    for f in "$AGENT_ROOT/vibe/home/.vibe/.env" "$AGENT_ROOT"/vibe/.keep*/.vibe/.env; do
+      [[ -f $f ]] || continue
+      only=; [[ $f == "$AGENT_ROOT"/vibe/.keep* ]] && only=MISTRAL_API_KEY
       if command -v python3 >/dev/null; then
         python3 -c '
-import sys
+import re, sys
+only = sys.argv[2]
 for raw in open(sys.argv[1], errors="replace"):
     line = raw.strip()
     if not line or line.startswith("#") or "=" not in line:
         continue
     if line.startswith("export "):
         line = line[7:].lstrip()
-    _, val = line.split("=", 1)
+    name, val = line.split("=", 1)
+    if only and name.strip() != only:
+        continue
     val = val.strip()
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ("\"", "\x27"):
         val = val[1:-1]
     elif "#" in val:
         val = val.split("#", 1)[0].rstrip()
-    if val:
+    if val and (not only or re.fullmatch(r"[A-Za-z0-9_-]{12,96}", val)):
         print(val)
-' "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null
+' "$f" "$only" 2>/dev/null
+      elif [[ -n $only ]]; then
+        sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$only[[:space:]]*=[[:space:]]*[\"']?([A-Za-z0-9_-]{12,96})[\"']?[[:space:]]*(#.*)?\r?$/\2/p" "$f"
       else
-        sed -nE "s/^[A-Za-z_]+=[\"']?([^\"']*)[\"']?\r?$/\1/p" "$AGENT_ROOT/vibe/home/.vibe/.env"
+        sed -nE "s/^[A-Za-z_]+=[\"']?([^\"']*)[\"']?\r?$/\1/p" "$f"
+      fi
+    done
+  } | awk 'length($0) >= 12 && !/[@ ]/'
+}
+# kilo_secret_shape: keep values that look like the bot's own Kilo grant credentials: the P-256
+# PKCS#8 private key ("key") or the "kilo_..." refresh token. The sandbox can write arbitrary
+# files into the store, so this shape check is not trust: newly seen values are only kept after
+# Kilo's service accepts the credential.
+kilo_secret_shape() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import base64, re, sys
+
+def tlv(b, i, end):
+    if i + 2 > end: raise ValueError
+    tag = b[i]; i += 1
+    n = b[i]; i += 1
+    if n & 0x80:
+        k = n & 0x7f
+        if k == 0 or k > 4 or i + k > end: raise ValueError
+        n = int.from_bytes(b[i:i+k], "big"); i += k
+    if i + n > end: raise ValueError
+    return tag, b[i:i+n], i + n
+
+def children(b):
+    out = []; i = 0
+    while i < len(b):
+        t, v, i = tlv(b, i, len(b)); out.append((t, v))
+    return out
+
+def is_key(v):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", v): return False
+    try:
+        b = base64.urlsafe_b64decode(v + "=" * ((4 - len(v) % 4) % 4))
+        t, v, i = tlv(b, 0, len(b))
+        if t != 0x30 or i != len(b): return False
+        c = children(v)
+        if len(c) != 3 or c[0][0] != 0x02 or c[0][1] not in (b"\x00", b"\x01") or c[1][0] != 0x30 or c[2][0] != 0x04: return False
+        if children(c[1][1]) != [(0x06, bytes.fromhex("2a8648ce3d0201")), (0x06, bytes.fromhex("2a8648ce3d030107"))]: return False
+        it, iv, ii = tlv(c[2][1], 0, len(c[2][1]))
+        if it != 0x30 or ii != len(c[2][1]): return False
+        ic = children(iv)
+        if len(ic) == 4:
+            if ic[2][0] != 0xa0 or ic[2][1] != bytes.fromhex("2a8648ce3d030107"): return False
+            ic = [ic[0], ic[1], ic[3]]
+        if len(ic) != 3 or ic[0][0] != 0x02 or ic[0][1] != b"\x01" or ic[1][0] != 0x04 or len(ic[1][1]) != 32: return False
+        if ic[2][0] != 0xa1: return False
+        pt, pv, pi = tlv(ic[2][1], 0, len(ic[2][1]))
+        return pt == 0x03 and pi == len(ic[2][1]) and len(pv) == 66 and pv[0] == 0 and pv[1] == 4
+    except Exception:
+        return False
+
+def ok(v):
+    if re.fullmatch(r"kilo_[A-Za-z0-9_-]{40,100}={0,2}", v):
+        try:
+            r = v[5:].rstrip("=")
+            if len(r) % 4 == 1: return False
+            base64.urlsafe_b64decode(r + "=" * ((4 - len(r) % 4) % 4))
+            return True
+        except Exception:
+            return False
+    return is_key(v)
+
+for line in sys.stdin:
+    v = line.rstrip("\r\n")
+    if ok(v): print(v)
+'
+  else
+    command grep -E '^(kilo_[A-Za-z0-9_-]{40,100}={0,2}|MIGH[A-Za-z0-9_-]{170,190})$' || (( $? == 1 ))   # no match is fine, an error is not
+  fi
+}
+# kilo_credential_values: grant fields from one .cred record that have the credential shape.
+kilo_credential_values() {
+  [[ -f $1 && ! -L $1 ]] || return 0
+  jq -r '.grant? | (.key?, .refresh?) | select(type == "string")' "$1" 2>/dev/null |
+    awk 'NF && !/[@ ]/ && !/:\/\// && !/^[\/~]/' | kilo_secret_shape
+}
+# kilo_active_credential: the .cred record the file-backend keyring currently selects.
+kilo_active_credential() {
+  local r="$AGENT_ROOT/kilo/data" h f
+  plain_path "$r" kilo-uts && [[ -d $r/kilo-uts ]] || return 1
+  plain_path "$r" kilo-uts/production.keyring.sqlite && [[ -f $r/kilo-uts/production.keyring.sqlite ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    h=$(python3 -c '
+import sqlite3, sys
+try:
+    db = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+    row = db.execute("select handle from account where id = 1").fetchone()
+    if row and isinstance(row[0], str): print(row[0])
+except Exception:
+    pass
+' "$r/kilo-uts/production.keyring.sqlite" 2>/dev/null) || return 1
+  elif command -v sqlite3 >/dev/null 2>&1; then
+    h=$(sqlite3 "$r/kilo-uts/production.keyring.sqlite" 'select handle from account where id=1' 2>/dev/null) || return 1
+  else
+    return 1
+  fi
+  [[ $h =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
+  f="$r/kilo-uts/production.$h.cred"
+  plain_path "$r" "kilo-uts/production.$h.cred" && [[ -f $f ]] || return 1
+  printf '%s\n' "$f"
+}
+# kilo_verify_grant <cred file>: ask Kilo's service, in a throwaway state copy holding only this
+# grant and its keyring, whether it accepts the credential. Real refreshed grants return the
+# authenticated account profile; rejected credentials and sandbox inventions do not. Requiring
+# the profile's identity fields (not just exit 0 or model-list text) keeps a rejected value from
+# entering the permanent secret history.
+kilo_verify_grant() {
+  local src=$1 r="$AGENT_ROOT/kilo/data" t bin
+  [[ -f $src && ! -L $src ]] || return 1
+  bin=$(command -v kilo) || return 1
+  plain_path "$r" kilo-uts/production.keyring.sqlite && [[ -f $r/kilo-uts/production.keyring.sqlite ]] || return 1
+  (   # a subshell, so its traps remove the copy on any exit without touching the caller's
+  t=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$t"' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM HUP
+  chmod 700 "$t" && mkdir -m700 -p "$t/data/kilo-uts" "$t/config" "$t/home" "$t/cache" &&
+    chmod 700 "$t/data" &&
+    cp -p -- "$r/kilo-uts/production.keyring.sqlite" "$t/data/kilo-uts/" &&
+    cp -p -- "$src" "$t/data/kilo-uts/$(basename -- "$src")" || exit 1
+  cd "$t" && env -i PATH="${PATH:-/usr/bin:/bin}" HOME="$t/home" \
+      XDG_DATA_HOME="$t/data" XDG_CONFIG_HOME="$t/config" XDG_CACHE_HOME="$t/cache" \
+      XDG_STATE_HOME="$t/home/.local/state" KILO_ACCOUNT_BACKEND=file \
+      DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 NO_UPDATE_NOTIFIER=1 TERM=dumb \
+      timeout "${KILO_VERIFY_TIMEOUT:-45}" "$bin" profile --json > "$t/out" 2>/dev/null &&
+     jq -e 'type == "object"
+            and (.name | type == "string" and length > 0)
+            and (.email | type == "string" and test("^[^@[:space:]]+@[^@[:space:]]+$"))' \
+       "$t/out" >/dev/null 2>&1 || exit 1
+  )
+}
+# kilo_secret_values: the credential fields Kilo currently selects for the bot. Other .cred
+# records and the legacy auth.json are writable by the sandbox and have no verified provenance, so
+# only the selected credential's grant fields are matched here (the snapshot below adds old ones
+# to the history once the service confirms them); values keep the grant shape too.
+kilo_secret_values() {
+  local f
+  f=$(kilo_active_credential 2>/dev/null) || return 0
+  kilo_credential_values "$f"
+}
+# Kilo's account store is writable by the agent and Kilo refreshes its tokens: a value can appear
+# in generated output and then be replaced in the store before the publication guard scans it.
+# Keep every real credential the store has held (state/ is never bound into a sandbox), but only
+# after Kilo's service accepts the active credential: a sandbox-written string must not become a
+# permanent global matcher. The shape check prunes junk already in the history.
+kilo_secret_snapshot() { # [observe]: observe=record unverified active values around a Kilo run
+  local observe=${1:-} h="$STATE/kilo-secret-history" p="$STATE/kilo-secret-pending" f vals v
+  local hist pend hist_new pend_new need rc=0
+  hist=$(mktemp) || return 1
+  pend=$(mktemp) || { rm -f -- "$hist"; return 1; }
+  # a short copy would replace the ledger below and drop credentials from the publication guard
+  if { [[ -f $h ]] && ! kilo_secret_shape < "$h" | awk 'NF && !seen[$0]++' > "$hist"; } ||
+     { [[ -f $p ]] && ! kilo_secret_shape < "$p" | awk 'NF && !seen[$0]++' > "$pend"; }; then
+    rm -f -- "$hist" "$pend"; return 1
+  fi
+  f=$(kilo_active_credential 2>/dev/null) || f=
+  if [[ -n $f ]]; then
+    vals=$(kilo_credential_values "$f" | awk 'NF && !seen[$0]++')
+    if [[ -n $vals ]]; then
+      if [[ $observe == observe ]]; then
+        while IFS= read -r v; do
+          [[ -n $v ]] || continue
+          command grep -qxF -- "$v" "$hist" || command grep -qxF -- "$v" "$pend" ||
+            printf '%s\n' "$v" >> "$pend" || rc=1
+        done <<<"$vals"
+      fi
+      need=0
+      while IFS= read -r v; do
+        [[ -n $v ]] || continue
+        command grep -qxF -- "$v" "$hist" || { need=1; break; }
+      done <<<"$vals"
+      if (( need )) && kilo_verify_grant "$f"; then
+        while IFS= read -r v; do
+          [[ -n $v ]] || continue
+          command grep -qxF -- "$v" "$hist" || printf '%s\n' "$v" >> "$hist"
+        done <<<"$vals"
       fi
     fi
-  } | awk 'length($0) >= 12 && !/[@ ]/'
+  fi
+  # beside the ledgers, so each mv is a rename: a copy that fails halfway would cut one short
+  mkdir -p "$STATE" && hist_new=$(mktemp "$STATE/.kilo-history.XXXXXX") && pend_new=$(mktemp "$STATE/.kilo-pending.XXXXXX") || {
+    rm -f -- "$hist" "$pend" "${hist_new:-}" "${pend_new:-}"; return 1; }
+  if [[ -s $hist || -e $h ]]; then
+    awk 'NF && !seen[$0]++' "$hist" > "$hist_new" &&
+      chmod 600 "$hist_new" && mv -f -- "$hist_new" "$h" || rc=1
+  else
+    rm -f -- "$hist_new"
+  fi
+  # A verified value is removed from pending: only unverified values stay in the scan set.
+  awk 'FILENAME==ARGV[1] { h[$0]=1; next } NF && !($0 in h) && !seen[$0]++' "$hist" "$pend" > "$pend_new" || rc=1
+  if (( rc == 0 )); then
+    if [[ -s $pend_new ]]; then
+      chmod 600 "$pend_new" && mv -f -- "$pend_new" "$p" || rc=1
+    else
+      rm -f -- "$pend_new" "$p"
+    fi
+  fi
+  rm -f -- "$hist" "$pend" "$pend_new" "$hist_new"
+  return $rc
+}
+# Pending values are run-scoped: keep them while saved work could still publish that run's text,
+# then drop them so an unverified or agent-written value cannot block unrelated later posts.
+kilo_secret_pending_cleanup() {
+  local p="$STATE/kilo-secret-pending"
+  [[ ${DRY_RUN:-0} != 1 && -e $p ]] || return 0
+  [[ -n $(find "$STATE/unpushed" "$STATE/prs-pending" -maxdepth 1 -name '*.json' -print -quit 2>/dev/null) ]] && return 0
+  rm -f -- "$p"
 }
 secret_in() { # text on stdin; succeeds if it holds a credential (prints the kind, never the value)
   local t; t=$(cat)
@@ -207,6 +437,8 @@ in_window() {
 runs_today() { cat "$STATE/runs-$(today)" 2>/dev/null || echo 0; }
 
 # ---------------------------------------------------------------- budget ----
+# --setting-sources project: only the repo's own settings. A canary in the config dir's CLAUDE.md
+# and in ~/.claude/CLAUDE.md was not read (the project's was), so the owner's memory can't leak in.
 CLAUDE_COMMON=(--strict-mcp-config --setting-sources project --no-session-persistence)
 
 # Extract the plan's utilization from a stream-json transcript on stdin.
@@ -220,25 +452,29 @@ parse_rate() {
 # A ~3k-token Haiku call: the cheapest way to read current utilization. It runs in its own sandbox with the
 # bot's token and config and the agent proxy (api.anthropic.com), never the owner's ~/.claude login.
 probe_usage() {
-  local u sock="$STATE/egress/proxy.sock" pd="$STATE/usage-probe" v
+  local u sock pd="$STATE/usage-probe" v cfg
   local -a box run
   [[ -s $CLAUDE_TOKEN_FILE ]] || { log "  usage probe skipped: no bot Claude token"; return 0; }
-  egress_up || return 0
-  mkdir -p "$pd" "$STATE/claude-config"
+  agent_proxy_start claude || return 0
+  sock=$AGENT_PROXY_SOCK
+  cfg=$(claude_cfg_copy) || { log "  usage probe skipped: no writable Claude config"; return 0; }
+  CLAUDE_CFG_RUNS+=("$cfg")   # the EXIT trap removes it if the probe is interrupted
+  mkdir -p "$pd"
   box=(bwrap --die-with-parent --new-session --unshare-all --clearenv
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/bin /sbin --symlink usr/lib /lib --symlink usr/lib /lib64
     --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run --tmpfs /var --tmpfs /home --tmpfs /root
-    --bind "$pd" "$pd" --bind "$STATE/claude-config" "$STATE/claude-config"
+    --bind "$pd" "$pd" --bind "$cfg" "$CLAUDE_CFG_DIR"
     --bind "$sock" "$sock" --setenv EGRESS_SOCK "$sock" --chdir "$pd"
     --setenv PATH /usr/local/bin:/usr/bin --setenv HOME "$pd" --setenv TMPDIR /tmp --setenv TERM dumb
     --setenv LANG "${LANG:-C.UTF-8}" --setenv SHELL /usr/bin/bash
-    --setenv CLAUDE_CONFIG_DIR "$STATE/claude-config" --setenv CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR 3
+    --setenv CLAUDE_CONFIG_DIR "$CLAUDE_CFG_DIR" --setenv CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR 3
     --setenv CLAUDE_CODE_SUBPROCESS_ENV_SCRUB 1 --setenv DISABLE_AUTOUPDATER 1)
   for v in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do box+=(--setenv $v "http://127.0.0.1:$EGRESS_PORT"); done
   [[ -d /opt ]] && box+=(--ro-bind /opt /opt)   # /usr/bin/claude is a wrapper that runs /opt/claude-code
   run=(/usr/bin/bash -c "$EGRESS_SHIM" egress)
   u=$(echo "Reply with just: ok" | timeout 120 "${box[@]}" -- "${run[@]}" claude -p --model haiku --max-turns 1 \
         --output-format stream-json --verbose --tools "" "${CLAUDE_COMMON[@]}" 3<"$CLAUDE_TOKEN_FILE" 2>/dev/null | parse_rate)
+  cleanup_claude_cfg
   [[ -n $u ]] && echo "$u" > "$STATE/usage.json"
   echo "$u"
 }
@@ -294,7 +530,7 @@ budget_ok() {
 # wall clock every 15s; a jump of more than 60s means we slept, so the run is killed.
 # rc = the command's, 124 on timeout, or 250 if it was stopped after a suspend.
 # If RUN_WATCH names a command, it is also run every 15s; when it succeeds the run is stopped (rc 251).
-SLEPT_RC=250 STUCK_RC=251
+SLEPT_RC=250 STUCK_RC=251 SNAP_RC=252   # SNAP: kilo's credential could not be recorded
 run_timed() {
   local limit=$1 pid w rc; shift
   timeout -k 15s "$limit" "$@" <&0 & pid=$!   # <&0: a background job would otherwise get /dev/null as stdin
@@ -306,7 +542,7 @@ run_timed() {
       (( EPOCHSECONDS - last > 60 )) && { kill -TERM "$pid" 2>/dev/null; exit 99; }
       [[ -n ${RUN_WATCH:-} ]] && $RUN_WATCH && { kill -TERM "$pid" 2>/dev/null; exit 98; }
       last=$EPOCHSECONDS
-    done ) </dev/null >/dev/null 2>&1 3<&- & w=$!
+    done ) </dev/null >/dev/null 2>&1 3<&- 8>&- 9>&- & w=$!   # never keep a lock fd (tick, model refresh) alive
   wait "$pid"; rc=$?
   rm -f "$STATE/active-pid"
   kill -TERM "$w" 2>/dev/null; wait "$w"
@@ -322,7 +558,7 @@ run_claude() {
   local dir=$1 schema=$2 tag=$3 out
   out="$LOGS/claude-$(date +%F-%H%M%S)-$tag.jsonl"
   [[ -s $CLAUDE_TOKEN_FILE ]] || { fail "Claude has no bot token" "run: ~/Projects/pr-autopilot/autopilot.sh set-claude-token"; return 1; }
-  sandbox_for "$dir" claude || { fail "sandbox setup failed for $tag"; return 1; }
+  sandbox_for "$dir" claude || { fail "sandbox setup failed for $tag"; cleanup_claude_cfg; return 1; }
   write_atomic "$STATE/runs-$(today)" $(( $(runs_today) + 1 ))
   log "  starting Claude ($MODEL, run $(runs_today) today, sandboxed): $tag"
   run_timed "$RUN_TIMEOUT" "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" claude -p --model "$MODEL" --max-turns "$MAX_TURNS" \
@@ -334,7 +570,7 @@ run_claude() {
   local rc=$?
   # The run's own transcript carries a fresh usage reading: keep it so the next tick can skip the probe.
   local u; u=$(parse_rate < "$out"); [[ -n $u ]] && echo "$u" > "$STATE/usage.json"
-  if (( rc == SLEPT_RC )); then log "  Claude stopped: the machine was suspended mid-run; the task is retried later"; return 3; fi
+  if (( rc == SLEPT_RC )); then log "  Claude stopped: the machine was suspended mid-run; the task is retried later"; cleanup_claude_cfg; return 3; fi
   local res; res=$(jq -sc '[.[]|select(.type=="result")]|last // {}' "$out" 2>/dev/null)
   log "  Claude finished: $(jq -r '"\(.subtype // "no result") turns=\(.num_turns // "?") error=\(.is_error // "?")"' <<<"$res")"
   # only the plan's own wording: a turn-limit error ("limit" alone matched it) must not pause Claude for the day
@@ -342,6 +578,9 @@ run_claude() {
      jq -r '.result // ""' <<<"$res" | $GREP -qiE 'usage limit|plan limit|limit reached'; then
     fail "Claude plan limit hit" "Claude runs paused for today; free agents keep going"; write_atomic "$STATE/runs-$(today)" "$MAX_RUNS_PER_DAY"
   fi
+  # The task callers run run_claude inside $(...), so the copy made for this run must be removed
+  # here: the parent tick's EXIT trap never sees this subshell's CLAUDE_CFG_RUNS.
+  cleanup_claude_cfg
   jq -c '.structured_output // (.result | try fromjson catch empty) // empty' <<<"$res" 2>/dev/null
 }
 
@@ -380,6 +619,153 @@ agent_dirs() {
   esac
   AHOME="$AGENT_ROOT/$1/home"; ADATA="$AGENT_ROOT/$1/data"; ACACHE="$AGENT_ROOT/$1/cache"
 }
+# agent_reset_for_repo <agent> <repo-dir>: one repo's agent home and cache never carry into
+# another's. The logins live outside those two (opencode/kilo auth.json and agy's keyrings in
+# data, vibe's key in home/.vibe/.env, Claude's token in state/), so they survive the wipe.
+# agent_config rewrites its own settings just before the sandbox, so those are kept too.
+AGENT_KEEP_FILES=(.vibe/.env .vibe/auth_mechanism.json .vibe/config.toml .gemini/antigravity-cli/settings.json)
+# plain_path <base> <rel>: every component of <base>/<rel> is a real entry, not a symlink, and rel
+# is relative without "..". A sandboxed agent runs as the same user, so it can leave a symlink at a
+# path the host later reads: no-follow checks must cover the parents too.
+plain_path() {
+  local cur=$1 p
+  local -a parts
+  [[ $2 == /* || $2 == *..* ]] && return 1
+  IFS=/ read -r -a parts <<< "$2"
+  for p in "${parts[@]}"; do cur+=/$p; [[ -L $cur ]] && return 1; done
+  return 0
+}
+# restore_kept_file <keep> <home> <rel>: copy one kept file through a sibling temp, then rename it
+# into place only after the copy succeeds, so a failed restore never leaves a truncated live file.
+restore_kept_file() {
+  local keep=$1 home=$2 rel=$3 tmp
+  [[ -e $home/$rel || -L $home/$rel ]] && return 1
+  mkdir -p -- "$home/$(dirname "$rel")" || return 1
+  tmp=$(mktemp "$home/$rel.restore.XXXXXX") || return 1
+  if ! cp -p -- "$keep/$rel" "$tmp"; then rm -f -- "$tmp"; return 1; fi
+  if ! mv -- "$tmp" "$home/$rel"; then rm -f -- "$tmp"; return 1; fi
+  return 0
+}
+# agent_reset_recover <agent>: finish or archive an interrupted reset before anything else uses
+# the home. Needs AHOME/ACACHE (run agent_dirs first). 0 when nothing is pending or it was handled.
+agent_reset_recover() {
+  local ag=$1 keep="$AGENT_ROOT/$1/.keep" rel left frc phase stale
+  [[ -e $keep ]] || return 0
+  mkdir -p -m700 -- "$AHOME" "$ACACHE" || return 1
+  phase=$(cat "$keep/.phase" 2>/dev/null)
+  left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null); frc=$?
+  if [[ $phase == wiped ]] || { [[ -z $phase ]] && (( frc == 0 )) && [[ -z $left ]]; }; then
+    # The wipe had finished, so the backup is complete. Restore only kept files missing from the
+    # live home: agent_config may already have regenerated .vibe/config.toml while the reset was
+    # pending, and that newer file must not be overwritten by the backup.
+    for rel in "${AGENT_KEEP_FILES[@]}"; do
+      plain_path "$keep" "$rel" && [[ -f $keep/$rel ]] || continue
+      plain_path "$AHOME" "$rel" || continue
+      [[ -e $AHOME/$rel ]] && continue
+      restore_kept_file "$keep" "$AHOME" "$rel" || {
+        log "  agent reset: couldn't put $rel back from $keep; keeping it for a retry"; return 1; }
+    done
+    rm -rf -- "$keep" && rm -f -- "$AHOME/.phase" || {
+      log "  agent reset: couldn't clean up $keep; keeping it"; return 1; }
+    return 0
+  fi
+  # The wipe may be partial. Put back what the live home has already lost (never through a
+  # symlink, never over a live file), then archive the backup and let the caller reset again.
+  for rel in "${AGENT_KEEP_FILES[@]}"; do
+    plain_path "$keep" "$rel" && [[ -f $keep/$rel ]] || continue
+    plain_path "$AHOME" "$rel" || continue
+    [[ -e $AHOME/$rel ]] && continue
+    restore_kept_file "$keep" "$AHOME" "$rel" || {
+      log "  agent reset: couldn't put $rel back from $keep; keeping it for a retry"; return 1; }
+  done
+  stale="$keep.stale-$EPOCHSECONDS"
+  mv -- "$keep" "$stale" || return 1
+  log "  agent reset: an earlier reset stopped midway; its backup is kept at $stale, starting over"
+  return 0
+}
+agent_reset_for_repo() {
+  local ag=$1 repo old mark="$AGENT_ROOT/$1/.last-repo" keep="$AGENT_ROOT/$1/.keep" rel left
+  repo=$(realpath -e "$2" 2>/dev/null || printf '%s' "$2")
+  old=$(cat "$mark" 2>/dev/null)
+  mkdir -p -m700 -- "$AHOME" "$ACACHE" || return 1
+  agent_reset_recover "$ag" || return 1
+  [[ $old == "$repo" ]] && return 0
+  mkdir -p -m700 "$keep" || return 1
+  for rel in "${AGENT_KEEP_FILES[@]}"; do
+    # A repo test runs as the same user, so it can leave a symlink at a kept path pointing to a
+    # host file the sandbox hides. cp would follow it and the next sandbox would get the bytes.
+    # plain_path walks it no-follow: only regular files with real directories are preserved.
+    plain_path "$AHOME" "$rel" || { log "  agent reset: not preserving $rel: it is (or goes through) a symlink"; continue; }
+    [[ -f $AHOME/$rel ]] || continue
+    mkdir -p -- "$keep/$(dirname "$rel")" && cp -p -- "$AHOME/$rel" "$keep/$rel" || {
+      log "  agent reset: couldn't preserve $rel; not clearing $AHOME"; rm -rf -- "$keep"; return 1; }
+  done
+  printf 'staged\n' > "$keep/.phase" || { rm -rf -- "$keep"; return 1; }
+  [[ -d $AHOME || -d $ACACHE ]] && chmod -R u+w -- "$AHOME" "$ACACHE" 2>/dev/null
+  find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null
+  # fail closed: never start repo B with repo A's files still visible. A failed scan is not an
+  # empty directory, so check find's exit status, not just its output.
+  left=$(find "$AHOME" "$ACACHE" -mindepth 1 -maxdepth 1 2>/dev/null) || {
+    log "  agent reset: couldn't verify $AHOME and $ACACHE are empty; not switching"; return 1; }
+  [[ -z $left ]] || return 1
+  printf 'wiped\n' > "$keep/.phase"
+  for rel in "${AGENT_KEEP_FILES[@]}"; do
+    plain_path "$keep" "$rel" && [[ -f $keep/$rel ]] || continue
+    plain_path "$AHOME" "$rel" || continue
+    restore_kept_file "$keep" "$AHOME" "$rel" || {
+      log "  agent reset: couldn't restore $rel from $keep; keeping the backup"; return 1; }
+  done
+  rm -f -- "$AHOME/.phase"
+  rm -rf -- "$keep"
+  write_atomic "$mark" "$repo"
+}
+# learn_seed <agent> <real data> <learn data> <real home> <learn home>: only what an agent needs to
+# run (its login and kept config), never its history. Learn mode allows every host, so the real
+# writable data must stay outside that sandbox.
+learn_seed() {
+  local ag=$1 rd=$2 ld=$3 rh=$4 lh=$5 rel f src list
+  local -a files
+  # The sandbox has these dirs writable (and learn mode allows every host): wipe and recreate them
+  # so a redirected destination can never make the seed overwrite a host file.
+  rm -rf -- "$ld" "$lh" || return 1
+  mkdir -p -m700 "$ld" "$lh" || return 1
+  # Seed only from paths that are fully real (plain_path): the production agent runs as the same
+  # user and could leave a credential path as a symlink to a host file, which a follow-copy would
+  # then import into a sandbox that allows every host.
+  case $ag in
+    opencode) f="$HOME/.local/share/opencode/auth.json"   # the host login: the sandbox cannot write it
+              if [[ -f $f ]]; then cp -p -- "$f" "$ld/auth.json" || return 1; fi ;;
+    kilo)     mkdir -p "$ld/kilo" "$ld/kilo-uts" || return 1
+              if plain_path "$rd" kilo/auth.json && [[ -f $rd/kilo/auth.json ]]; then
+                cp -p -- "$rd/kilo/auth.json" "$ld/kilo/auth.json" || return 1
+              fi
+              # the account store is the login: keyring + .cred records together
+              if plain_path "$rd" kilo-uts && [[ -d $rd/kilo-uts ]]; then
+                list=$(mktemp) || return 1
+                if ! find "$rd/kilo-uts" -maxdepth 1 -type f -print0 > "$list"; then
+                  rm -f -- "$list"; return 1
+                fi
+                mapfile -d '' -t files < "$list" || { rm -f -- "$list"; return 1; }
+                rm -f -- "$list"
+                for src in "${files[@]}"; do cp -p -- "$src" "$ld/kilo-uts/" || return 1; done
+              fi ;;
+    agy)      if plain_path "$rd" keyrings && [[ -d $rd/keyrings ]]; then
+                mkdir -p "$ld/keyrings" || return 1
+                list=$(mktemp) || return 1
+                if ! find "$rd/keyrings" -maxdepth 1 -type f -print0 > "$list"; then
+                  rm -f -- "$list"; return 1
+                fi
+                mapfile -d '' -t files < "$list" || { rm -f -- "$list"; return 1; }
+                rm -f -- "$list"
+                for src in "${files[@]}"; do cp -p -- "$src" "$ld/keyrings/" || return 1; done
+              fi ;;
+  esac
+  for rel in "${AGENT_KEEP_FILES[@]}"; do
+    plain_path "$rh" "$rel" && [[ -f $rh/$rel ]] || continue
+    mkdir -p -- "$lh/$(dirname "$rel")" && cp -p -- "$rh/$rel" "$lh/$rel" || return 1
+  done
+  return 0
+}
 agent_config() {
   local rules perm a
   rules=$({ printf '%s\n' "${ALLOWED_TOOLS[@]}" | sed -n 's/^Bash(\(.*\):\*)$/\1/p'; printf '%s\n' "${FREE_EXTRA_BASH[@]}"; } | jq -R . | jq -sc '
@@ -398,13 +784,14 @@ agent_config() {
   jq -n --argjson p "$perm" '{"$schema":"https://opencode.ai/config.json", permission:$p}' > "$AGENT_CFG/opencode/opencode.json"
   jq -n --argjson p "$perm" '{"$schema":"https://app.kilo.ai/config.json",  permission:$p}' > "$AGENT_CFG/kilo/kilo.json"
   # separate session history from yours; share only the login (each in its own agent's data dir)
-  for a in opencode kilo; do
+  for a in opencode; do
     agent_dirs "$a" || continue
     mkdir -p -m 700 "$ADATA"
     [[ -f $HOME/.local/share/$a/auth.json ]] && ln -sf "$HOME/.local/share/$a/auth.json" "$ADATA/auth.json"
   done
+  rm -f "$AGENT_ROOT/kilo/data/auth.json"   # kilo keeps its own login (data/kilo, data/kilo-uts), not a link to yours
   # agy and vibe get the same command allowlist. Both deny anything else in headless mode.
-# (their model API hosts are in AGENT_HOSTS, config.sh)
+# (their model API hosts are in AGENT_HOSTS_<AGENT>, config.sh)
   # Their home config is rewritten before every run: the agent home is writable, so an agent
   # that granted itself more there would only keep it until the next run.
   local allow; allow=$(jq -c '[to_entries[] | select(.value=="allow") | .key | select(endswith(" *") | not)]' <<<"$rules")
@@ -457,8 +844,14 @@ migrate_pairs() {
     "$STATE/agent-cache/claude-cli-nodejs"    "$AGENT_ROOT/claude/cache/claude-cli-nodejs"
 }
 migrate_agents() { # [--revert]
-  local revert=false from to t n=0
+  local revert=false from to t n=0 a
   [[ ${1:-} == --revert ]] && revert=true
+  # Finish any interrupted per-agent reset first: an older layout (or the rollback target) has no
+  # recovery reader, so a login left in .keep must be put back before the homes are moved.
+  for a in "${AGENT_NAMES[@]}"; do
+    agent_dirs "$a" || return 1
+    agent_reset_recover "$a" || { echo "couldn't recover $a's interrupted reset; nothing moved"; return 1; }
+  done
   while IFS=$'\t' read -r from to; do
     if $revert; then t=$from; from=$to; to=$t; fi
     [[ -e $from || -L $from ]] || continue
@@ -478,8 +871,8 @@ migrate_agents() { # [--revert]
 # Visible: /usr, /etc, the worktree (rw), the repo's git objects + this worktree's git dir (rw),
 # the rest of that .git read-only (config, hooks, refs: no planting hooks in your clone),
 # the bot's agent config (ro) / data / cache / home, the agent's own login, and toolchains
-# (~/.local/bin, uv, pnpm, rustup, ~/.cargo/bin) read-only. No network except through the egress
-# proxy, which allows only AGENT_HOSTS (see sandbox_for).
+# (~/.local/bin, uv, pnpm, rustup, ~/.cargo/bin) read-only. No network except through the agent's
+# own egress proxy, filtered to that agent's hosts (see sandbox_for).
 # Bot-only git excludes: dependency/build artifacts are never committed, and survive `git clean`
 # between runs (so installs are reused). Used inside the sandbox and by the bot's own git calls.
 BOT_EXCLUDES="$AGENT_CFG/git-excludes"; mkdir -p "$AGENT_CFG"
@@ -492,52 +885,137 @@ SANDBOX=()
 # keyring lives in agy's own data dir (agents/agy/data/keyrings/), signed in once with
 # `autopilot.sh agy-login`.
 # Its password is fixed: like opencode's auth.json, the protection is that only the bot sees it.
-# agy's model API host is in AGENT_HOSTS (config.sh): agy reaches it through the egress proxy.
+# agy's model API host is in AGENT_HOSTS_AGY (config.sh): agy reaches it through its own egress proxy.
 AGY_KEYRING=(/usr/bin/bash -c 'mkdir -m700 -p "$XDG_RUNTIME_DIR"; exec dbus-run-session -- /usr/bin/bash -c '\''
   eval "$(printf pr-autopilot | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null)"; exec "$@"'\'' agy "$@"' agy)
-# Agents have no network of their own. Their traffic goes through a host proxy (tinyproxy, filtered
-# to AGENT_HOSTS) reached over a unix socket: inside the sandbox a socat listener on 127.0.0.1:8899
-# bridges to that socket, and EGRESS_RUN starts it before the agent's command. Test code run by an
-# agent is no exception: it gets the same proxy and no other route out. egress_up keeps the host side
-# running and restarts it when the allowlist changes. The host daemons are the bot's own (not the
-# sandbox's), so they start on the first sandboxed step of a tick and survive it.
+# Agents have no network of their own. Each agent has its own host proxy (tinyproxy, filtered to
+# that agent's list) reached over its own unix socket: inside the sandbox a socat listener on
+# 127.0.0.1:8899 bridges to that socket, and EGRESS_RUN starts it before the agent's command. Test
+# code run by an agent is no exception: it gets the same proxy and no other route out.
+# agent_proxy_start keeps the host side running and restarts only that agent's proxy when its
+# allowlist changes. The host daemons are the bot's own (not the sandbox's), so they start on the
+# first sandboxed step of a tick and survive it.
 EGRESS_PORT=8899          # the port inside each sandbox's own network namespace, where the bridge listens
 EGRESS_DEPS_PORT=8898     # host port of the dependency installs' proxy (registries only), see egress_deps_up
+AGENT_PROXY_PORT_BASE=8910 # host ports of the agents' own proxies: one per agent, never shared
+AGENT_PROXY_SOCK=         # the socket agent_proxy_start made, for the sandbox being built
+AGENT_LEARN=0   # 1 only while learn-hosts runs: log every host an agent asks for, deny nothing.
+                # Never read from the environment: an inherited AGENT_LEARN=1 would silently turn
+                # a production run into allow-everything logging.
 EGRESS_SHIM='socat TCP-LISTEN:8899,fork,bind=127.0.0.1 UNIX-CONNECT:"$EGRESS_SOCK" 3<&- 2>/dev/null &
 for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/8899) 2>/dev/null && break; sleep 0.05; done
 exec "$@"'
 EGRESS_RUN=()   # the command prefix that starts the bridge inside the sandbox; empty without the proxy
+egress_filter() { # <dir> [allowed host regex...]: the proxy's filter file; an empty list denies everything
+  local dir=$1; shift
+  mkdir -p "$dir"
+  if (( $# )); then printf '%s\n' "$@" > "$dir/allow.new"; else : > "$dir/allow.new"; fi
+}
+agent_hosts() { # <agent> [learn]: its allowlist, one anchored regex per line (nothing for none)
+  local a=${1:-} v h
+  case $a in
+    none) return 0 ;;   # untrusted code (grading a trial): no route out
+    opencode|kilo|agy|vibe|claude) ;;
+    *) return 1 ;;
+  esac
+  if [[ ${2:-$AGENT_LEARN} == 1 ]]; then printf '%s\n' '.*'; return 0; fi   # learn: log everything
+  v="AGENT_HOSTS_${a^^}"
+  declare -p "$v" >/dev/null 2>&1 || return 1
+  local -n hosts=$v
+  printf '%s\n' "${hosts[@]}"
+  unset -n hosts
+}
+agent_proxy_port() { # <agent>: its own host port (none gets one after the agents)
+  local i
+  if [[ ${1:-} == none ]]; then echo $(( AGENT_PROXY_PORT_BASE + ${#AGENT_NAMES[@]} )); return 0; fi
+  for i in "${!AGENT_NAMES[@]}"; do [[ ${AGENT_NAMES[i]} == "$1" ]] && { echo $(( AGENT_PROXY_PORT_BASE + i )); return 0; }; done
+  return 1
+}
+egress_pid_matches() { # <pid> <marker>: true when the PID is alive and its command line names our daemon's file
+  local pid=${1:-} marker=${2:-} cmd
+  [[ $pid =~ ^[0-9]+$ && -n $marker ]] || return 1
+  cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+  [[ -n $cmd && $cmd == *"$marker"* ]]
+}
+egress_listener_owned() { # <pid> <port>: every listener that would take a 127.0.0.1:<port> connect is <pid>'s
+  local pid=$1 hex inode found=1
+  hex=$(printf '%04X' "$2")
+  while read -r inode; do
+    [[ -n $(find "/proc/$pid/fd" -maxdepth 1 -lname "socket:\[$inode\]" -print -quit 2>/dev/null) ]] || return 1
+    found=0
+  done < <(awk -v p=":$hex" '$4 == "0A" && ($2 == "0100007F" p || $2 == "00000000" p) { print $10 }' /proc/net/tcp)
+  return $found
+}
+egress_policy() { echo "$2"; cat "$1/tinyproxy.conf" "$1/allow.txt" 2>/dev/null; } # <dir> <pid>: what that daemon loaded
+# egress_ready <dir> <port>: the port belongs to our own tinyproxy, started with the current filter.
+# An open port proves neither: another listener, or an old daemon, would enforce another policy.
+egress_ready() {
+  local pid; pid=$(cat "$1/tinyproxy.pid" 2>/dev/null)
+  egress_pid_matches "$pid" "$1/tinyproxy.conf" && egress_listener_owned "$pid" "$2" &&
+    cmp -s <(egress_policy "$1" "$pid") "$1/active"
+}
 egress_start() { # <dir> <host port> <allowed host regexes...>: starts or restarts a host proxy and its socket in <dir>; returns 1 when they don't come up
   local dir=$1 port=$2 i pid old; shift 2
-  mkdir -p "$dir"; printf '%s\n' "$@" > "$dir/allow.new"
-  if ! cmp -s "$dir/allow.new" "$dir/allow.txt" 2>/dev/null || ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+  egress_filter "$dir" "$@"
+  if ! cmp -s "$dir/allow.new" "$dir/allow.txt" 2>/dev/null || ! egress_ready "$dir" "$port"; then
     mv "$dir/allow.new" "$dir/allow.txt"
+    rm -f "$dir/active"
     old=$(cat "$dir/tinyproxy.pid" 2>/dev/null)
-    if [[ -n $old ]]; then
+    if egress_pid_matches "$old" "$dir/tinyproxy.conf"; then
       kill "$old" 2>/dev/null || true
       # Wait for the old listener to release the port. Launching immediately raced its socket
       # close: the new daemon failed to bind while the port probe still saw the dying one.
-      for i in $(seq 40); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
+      for i in $(seq 40); do
+        if ! kill -0 "$old" 2>/dev/null || ! egress_pid_matches "$old" "$dir/tinyproxy.conf"; then break; fi
+        sleep 0.05
+      done
     fi
     printf '%s\n' "Port $port" "Listen 127.0.0.1" "Allow 127.0.0.1" "Timeout 60" "MaxClients 20" "PidFile \"$dir/tinyproxy.pid\"" \
       "LogFile \"$dir/tinyproxy.log\"" "FilterDefaultDeny Yes" "Filter \"$dir/allow.txt\"" "FilterExtended Yes" \
       "ConnectPort 443" > "$dir/tinyproxy.conf"
-    tinyproxy -c "$dir/tinyproxy.conf" </dev/null 9>&- >>"$LOG" 2>&1
-    for i in $(seq 40); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.05; done
+    rm -f "$dir/tinyproxy.pid"   # so only the daemon launched here can be recorded as active
+    tinyproxy -c "$dir/tinyproxy.conf" </dev/null 8>&- 9>&- >>"$LOG" 2>&1
+    for i in $(seq 40); do
+      pid=$(cat "$dir/tinyproxy.pid" 2>/dev/null)
+      if egress_pid_matches "$pid" "$dir/tinyproxy.conf" && egress_listener_owned "$pid" "$port"; then
+        egress_policy "$dir" "$pid" > "$dir/active"; break
+      fi
+      sleep 0.05
+    done
   else rm -f "$dir/allow.new"; fi
-  pid=$(cat "$dir/socat.pid" 2>/dev/null)
-  if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null || [[ ! -S $dir/proxy.sock ]]; then
-    [[ -n $pid ]] && kill "$pid" 2>/dev/null
+  if ! egress_ready "$dir" "$port"; then
+    pid=$(cat "$dir/socat.pid" 2>/dev/null)   # never leave a bridge to someone else's listener
+    if egress_pid_matches "$pid" "$dir/proxy.sock"; then kill "$pid" 2>/dev/null; fi
     rm -f "$dir/proxy.sock"
-    socat UNIX-LISTEN:"$dir/proxy.sock",fork,unlink-early,mode=600 TCP:127.0.0.1:$port </dev/null 9>&- >>"$LOG" 2>&1 &
+    log "  the host egress proxy on port $port did not start, or something else holds the port (see $LOG); sandboxed commands that need it can't run until it does"
+    return 1
+  fi
+  pid=$(cat "$dir/socat.pid" 2>/dev/null)
+  if [[ -z $pid ]] || ! egress_pid_matches "$pid" "$dir/proxy.sock" || [[ ! -S $dir/proxy.sock ]]; then
+    if egress_pid_matches "$pid" "$dir/proxy.sock"; then kill "$pid" 2>/dev/null; fi
+    rm -f "$dir/proxy.sock"
+    socat UNIX-LISTEN:"$dir/proxy.sock",fork,unlink-early,mode=600 TCP:127.0.0.1:$port </dev/null 8>&- 9>&- >>"$LOG" 2>&1 &
     echo $! > "$dir/socat.pid"
     for i in $(seq 40); do [[ -S $dir/proxy.sock ]] && break; sleep 0.05; done
   fi
-  (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && [[ -S $dir/proxy.sock ]] && return 0
-  log "  the host egress proxy on port $port did not start (see $LOG); sandboxed commands that need it can't reach their hosts until it does"
+  [[ -S $dir/proxy.sock ]] && return 0
+  log "  the host egress socket for port $port did not start (see $LOG); sandboxed commands that need it can't reach their hosts until it does"
   return 1
 }
-egress_up() { egress_start "$STATE/egress" "$EGRESS_PORT" "${AGENT_HOSTS[@]}"; }                 # agents: model APIs and GitHub
+agent_proxy_start() { # <agent> [learn]: start that agent's own filtered proxy; sets AGENT_PROXY_SOCK
+  local ag=${1:-} learn=${2:-${AGENT_LEARN:-0}} dir port hosts_out h
+  local -a hosts=()
+  agent_proxy_port "$ag" >/dev/null || return 1
+  dir="$STATE/egress/$ag"; port=$(agent_proxy_port "$ag")
+  # Learning logs every host with a ".*" filter. It must never rewrite the filter of the proxy a
+  # real sandbox for the same agent is using, so it gets its own directory, socket and port.
+  if (( learn )); then dir="$STATE/egress-learn/$ag"; port=$(( port + 100 )); fi
+  hosts_out=$(agent_hosts "$ag" "$learn") || return 1
+  while IFS= read -r h; do [[ -n $h ]] && hosts+=("$h"); done <<<"$hosts_out"
+  if (( ${#hosts[@]} )); then egress_start "$dir" "$port" "${hosts[@]}" || return 1
+  else egress_start "$dir" "$port" || return 1; fi
+  AGENT_PROXY_SOCK="$dir/proxy.sock"
+}
 egress_deps_up() { egress_start "$STATE/egress-deps" "$EGRESS_DEPS_PORT" "${DEPS_HOSTS[@]}"; }   # dependency installs: package registries only
 # bwrap creates its mount point on the host if the destination path doesn't exist. An empty
 # package.json/.gitmodules left behind that way is swept up by commit_leftovers and then makes
@@ -558,6 +1036,84 @@ cleanup_sandbox_placeholders() {
   SANDBOX_PLACEHOLDERS=()
 }
 
+# Claude's config dir is never shared between runs: templates/claude-config is a pristine,
+# committed seed, and every run (the usage probe too) gets a writable copy of it on a tmpfs,
+# thrown away afterwards. Caches, transcripts or a CLAUDE.md poisoned by one run can't reach
+# the next, and the agent never sees the template itself.
+CLAUDE_CFG_DIR=/run/claude-config
+CLAUDE_CFG_TEMPLATE="${CLAUDE_CFG_TEMPLATE:-$HERE/templates/claude-config}"
+CLAUDE_CFG= CLAUDE_CFG_RUNS=()
+claude_cfg_base() { # print the tmpfs to put per-run configs on (the one with the most room)
+  local b free best= max=-1
+  # an explicit override is used as is, even on disk (the tests do that)
+  if [[ -n ${CLAUDE_CFG_TMPFS:-} ]]; then
+    [[ -d $CLAUDE_CFG_TMPFS && -w $CLAUDE_CFG_TMPFS ]] || return 1
+    printf '%s\n' "$CLAUDE_CFG_TMPFS"; return 0
+  fi
+  for b in "${XDG_RUNTIME_DIR:-}" /dev/shm "${TMPDIR:-}" /tmp; do
+    [[ -n $b && -d $b && -w $b ]] || continue
+    [[ $(stat -f -c %T "$b" 2>/dev/null) == tmpfs ]] || continue
+    free=$(df -Pk "$b" 2>/dev/null | awk 'NR==2{print $4}')
+    (( ${free:-0} > max )) && { max=$free; best=$b; }
+  done
+  [[ -n $best ]] && printf '%s\n' "$best"
+}
+sweep_claude_cfg() { # <base>: drop copies left by a run killed before its cleanup
+  local d
+  while IFS= read -r -d '' d; do
+    chmod -R u+w -- "$d" 2>/dev/null
+    rm -rf -- "$d" 2>/dev/null || log "  couldn't remove an old Claude config copy: $d"
+  done < <(find "$1" -mindepth 1 -maxdepth 1 -type d -name "pr-autopilot-claude-$UID.*" \
+             -mmin +"${CLAUDE_CFG_KEEP_MIN:-1440}" -print0 2>/dev/null)
+}
+claude_cfg_copy() { # make one fresh writable copy of the template and print its path
+  local b d
+  [[ -d $CLAUDE_CFG_TEMPLATE ]] || return 1
+  b=$(claude_cfg_base) || return 1
+  # Sweep before allocating: cp -a may give the new directory the template's old mtime, so a
+  # sweep after the copy could delete the copy just made once the template is a day old.
+  sweep_claude_cfg "$b"
+  # Include this shell's PID: $$ stays the same inside command substitutions, so the parent's
+  # EXIT cleanup can find a copy whose registering subshell was killed before its own cleanup.
+  d=$(mktemp -d "$b/pr-autopilot-claude-$UID.$$.XXXXXX") || return 1
+  if ! cp -a "$CLAUDE_CFG_TEMPLATE/." "$d/"; then rm -rf -- "$d"; return 1; fi
+  # Give the copy a fresh mtime too, so a sweep in another process does not mistake it for a
+  # leftover from an interrupted run.
+  touch -- "$d" 2>/dev/null || { rm -rf -- "$d"; return 1; }
+  printf '%s\n' "$d"
+}
+claude_cfg_new() { # for sandbox_for: a per-run copy, cleaned by the next one or at exit
+  cleanup_claude_cfg
+  CLAUDE_CFG=$(claude_cfg_copy) || return 1
+  CLAUDE_CFG_RUNS+=("$CLAUDE_CFG")
+}
+cleanup_claude_cfg() {
+  local d b k found keep=() prefix="pr-autopilot-claude-$UID.$$."
+  for d in "${CLAUDE_CFG_RUNS[@]}"; do
+    [[ -n $d ]] || continue
+    chmod -R u+w -- "$d" 2>/dev/null
+    if rm -rf -- "${d:?}"; then continue; fi
+    log "  couldn't remove Claude config copy $d; keeping it for the next cleanup"
+    keep+=("$d")
+  done
+  # Also clean copies created inside command substitutions: their array append never reached
+  # this shell, so match this tick's PID prefix in every tmpfs base it could have used.
+  for b in "${CLAUDE_CFG_TMPFS:-}" "${XDG_RUNTIME_DIR:-}" /dev/shm "${TMPDIR:-}" /tmp; do
+    [[ -n $b && -d $b ]] || continue
+    while IFS= read -r -d '' d; do
+      [[ -e $d || -L $d ]] || continue
+      found=0
+      for k in "${keep[@]}"; do [[ $k == "$d" ]] && { found=1; break; }; done
+      (( found )) && continue
+      chmod -R u+w -- "$d" 2>/dev/null
+      if rm -rf -- "${d:?}"; then continue; fi
+      log "  couldn't remove Claude config copy $d; keeping it for the next cleanup"
+      keep+=("$d")
+    done < <(find "$b" -mindepth 1 -maxdepth 1 -type d -name "$prefix*" -print0 2>/dev/null)
+  done
+  CLAUDE_CFG_RUNS=("${keep[@]}") CLAUDE_CFG=
+}
+
 sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy); deps = a dependency install (the registry proxy,
   # its own home and cache, no agent config or login); net = the step's own network, for interactive logins.
   # <agent> is mandatory outside deps mode and must be one of AGENT_NAMES, or none for a sandbox that must
@@ -567,11 +1123,29 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   elif [[ $ag == none ]]; then home="$STATE/scratch/home"; cache="$STATE/scratch/cache"; cfg=$AGENT_CFG; data="$STATE/scratch/data"
   else
     agent_dirs "$ag" || return 1
-    home=$AHOME; cache=$ACACHE; cfg=$AGENT_CFG; data=$ADATA
+    # remember credentials a run may refresh away; unrecorded ones could pass the publication guard
+    if [[ $ag == kilo ]] && ! kilo_secret_snapshot observe; then
+      log "  couldn't record kilo's credentials; not starting it"; return "$SNAP_RC"
+    fi
+    if (( AGENT_LEARN )); then
+      # Learning allows every host, so it must not hand an agent its real session history or
+      # writable production state: a scratch home/cache/data with only the login material copied.
+      home="$STATE/egress-learn/state/$ag/home"; cache="$STATE/egress-learn/state/$ag/cache"; data="$STATE/egress-learn/state/$ag/data"
+      cfg=$AGENT_CFG
+      # once per learn run: the follow-up turn resumes a session kept in this data dir. The marker
+      # is outside every sandbox, and nothing is copied in again once it exists.
+      if [[ ! -e $STATE/egress-learn/seeded/$ag ]]; then
+        learn_seed "$ag" "$ADATA" "$data" "$AHOME" "$home" || return 1
+        mkdir -p "$STATE/egress-learn/seeded" && : > "$STATE/egress-learn/seeded/$ag" || return 1
+      fi
+    else
+      home=$AHOME; cache=$ACACHE; cfg=$AGENT_CFG; data=$ADATA
+    fi
   fi
   common=$(git -C "$d" rev-parse --path-format=absolute --git-common-dir) || return 1
   gd=$(git -C "$d" rev-parse --path-format=absolute --git-dir) || return 1
   mkdir -p "$home" "$cache" "$cfg" "$data"
+  [[ $mode == deps || $ag == none || $AGENT_LEARN == 1 ]] || agent_reset_for_repo "$ag" "$d" || return 1
   EGRESS_RUN=()
   SANDBOX=(bwrap --die-with-parent --new-session --unshare-all --clearenv
     --setenv DISABLE_AUTOUPDATER 1 --setenv DISABLE_UPDATES 1
@@ -581,7 +1155,7 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   if [[ $mode == net ]]; then SANDBOX+=(--share-net)
   else
     if [[ $mode == deps ]]; then egress_deps_up || return 1; sock="$STATE/egress-deps/proxy.sock"
-    else egress_up || return 1; sock="$STATE/egress/proxy.sock"; fi
+    else agent_proxy_start "$ag" || return 1; sock=$AGENT_PROXY_SOCK; fi
     SANDBOX+=(--bind "$sock" "$sock" --setenv EGRESS_SOCK "$sock")
     for v in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do SANDBOX+=(--setenv $v "http://127.0.0.1:$EGRESS_PORT"); done
     # The bridge is a plain HTTP CONNECT proxy (not SOCKS); ALL_PROXY stays http:// because every
@@ -609,8 +1183,9 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
   for p in "$d/.git" "$gd/commondir" "$gd/gitdir" "$common/config" "$common/hooks"; do
     [[ -f $p || ( $p == "$common/hooks" && -d $p ) ]] && SANDBOX+=(--ro-bind "$p" "$p")
   done
-  # only this agent's own login (in its data dir, a link to the host file): never another agent's
-  if [[ $mode != deps && ( $ag == opencode || $ag == kilo ) ]]; then
+  # only opencode's login is still the host file (a link in its data dir): never another agent's.
+  # Kilo has its own login in its data dir (data/kilo, data/kilo-uts), bound rw below with data.
+  if [[ $mode != deps && $ag == opencode ]]; then
     [[ -f $HOME/.local/share/$ag/auth.json ]] && SANDBOX+=(--ro-bind "$HOME/.local/share/$ag/auth.json" "$HOME/.local/share/$ag/auth.json")
   fi
   SANDBOX+=(--chdir "$d"
@@ -624,10 +1199,13 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
     --setenv GIT_CONFIG_COUNT 3 --setenv GIT_CONFIG_KEY_0 maintenance.auto --setenv GIT_CONFIG_VALUE_0 false
     --setenv GIT_CONFIG_KEY_1 gc.auto --setenv GIT_CONFIG_VALUE_1 0
     --setenv GIT_CONFIG_KEY_2 core.excludesFile --setenv GIT_CONFIG_VALUE_2 "$BOT_EXCLUDES")
+  # Kilo's account store: its own file-based login in data, never the desktop keyring (the
+  # sandbox has no session bus to unlock one).
+  [[ $ag == kilo ]] && SANDBOX+=(--setenv KILO_ACCOUNT_BACKEND file)
   [[ -d $d/.venv ]] && SANDBOX+=(--setenv VIRTUAL_ENV "$d/.venv")
   if [[ $ag == claude ]]; then   # bot-only Claude config; token arrives on fd 3; scrubbed from subprocesses
-    mkdir -p "$STATE/claude-config"
-    SANDBOX+=(--bind "$STATE/claude-config" "$STATE/claude-config" --setenv CLAUDE_CONFIG_DIR "$STATE/claude-config"
+    claude_cfg_new || return 1
+    SANDBOX+=(--bind "$CLAUDE_CFG" "$CLAUDE_CFG_DIR" --setenv CLAUDE_CONFIG_DIR "$CLAUDE_CFG_DIR"
       --setenv CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR 3 --setenv CLAUDE_CODE_SUBPROCESS_ENV_SCRUB 1
       --setenv DISABLE_AUTOUPDATER 1)
   else
@@ -689,8 +1267,9 @@ free_tools() {
 # agy_denied <out.jsonl>: what agy's latest call denied, as "command", "write_file" or both (comma list)
 agy_denied() { jq -rs '[.[] | select(.event == "result")] | last | .result.denied_actions // [] | map(.action) | unique | join(",")' "$1" 2>/dev/null; }
 free_session() { jq -r '.sessionID // .sessionId // .result.conversation_id // .conversation_id // empty' "$1" 2>/dev/null | tail -1; }
-# free_limited <out.jsonl>: seconds to wait if the provider rate-limited the run (HTTP 429), else nothing
+# free_limited <out.jsonl> [agent]: seconds to wait if the provider rate-limited the run (HTTP 429), else nothing
 free_limited() {
+  [[ ${2:-kilo} == kilo ]] && free_signed_out "$1" && return 0   # a signed-out reply is not a provider rate limit
   # opencode: {status:429, type:"provider.free-limit"}; kilo: {name:"APIError", data:{statusCode:429}}
   # (2026-11-09 lfm-3 "temporarily rate-limited upstream" was missed: follow-up asked, trial scored as a fail)
   local s; s=$(jq -rs '[.[] | select(.type=="error") | .error | select(.status == 429 or .data.statusCode? == 429
@@ -725,12 +1304,36 @@ free_stuck() {
       else empty end]
     | length - ((indices(false) | last) // -1) - 1 >= $n' "$1" 2>/dev/null | $GREP -qx true
 }
+free_signed_out() { # <out.jsonl>: the provider said "sign up"/"not signed in": a login, not a rate limit
+  # Only provider error events: a signed-in run can print these words in tool output or its own
+  # text, and a false match would bench the whole kilo lane until a probe passes.
+  local re='sign up for free|need to sign up|not signed in|run .?kilo auth login'
+  jq -r 'select(.type == "error") | .error | tostring' "$1" 2>/dev/null | $GREP -qiE "$re" && return 0
+  # stderr: only the CLI's own auth instruction, not whatever a tool printed there
+  $GREP -qiE 'run .?kilo auth login' "${1%.jsonl}.err" 2>/dev/null
+}
+kilo_login_probe() { # inside a kilo sandbox: 0 signed in, 1 signed out, 2 couldn't tell
+  local out n
+  out=$(timeout 60 "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" kilo auth list 2>/dev/null) || return 2
+  n=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$out" | sed -nE 's/.*[^0-9]([0-9]+) credentials?.*/\1/p' | head -1)
+  [[ -n $n ]] || return 2
+  (( n > 0 ))
+}
+kilo_note_signed_out() { # notify once, then bench the lane until a probe passes
+  [[ $AGENT_LEARN == 1 || -f $KILO_LOGIN_MARK ]] || notify normal "pr-autopilot: kilo signed out" \
+    "The sandboxed kilo has no credential, so its lane is benched. Log in, then run ./autopilot.sh selftest." "kilo-signed-out"
+  write_atomic "$KILO_LOGIN_MARK" "$(date -Is)"
+}
 FREE_NUDGE_TIMEOUT="${FREE_NUDGE_TIMEOUT:-5m}"   # the one follow-up turn that asks for a missing JSON result
 AGY_RESUMES="${AGY_RESUMES:-4}"   # agy ends a headless run when it denies a command; continue it this often
 
 # cool_file <agent:model>: cooldowns are per model, not per agent, so one opencode model running
 # out of free quota does not bench the other opencode models (2026-11-09: deepseek -> beam)
-cool_file() { local k=${1//\//_}; printf '%s' "$STATE/agentcool/${k//:/_}"; }
+cool_file() {
+  local k=${1//\//_} d="$STATE/agentcool"
+  [[ ${AGENT_LEARN:-0} == 1 ]] && d="$STATE/egress-learn/state/agentcool"   # a learn run never touches production cooldowns
+  printf '%s' "$d/${k//:/_}"
+}
 
 # free_cmd <agent> <model> [session] [schema]: the agent's headless command line -> FREE_CMD
 # The prompt goes on stdin. agy takes it as an NDJSON message (`-p -` is the literal prompt "-":
@@ -769,7 +1372,14 @@ free_step() {
   local agent=${1%%:*} model=${1#*:} out=$3 rc err="${3%.jsonl}.err" tmp="${3%.jsonl}.err.tmp"
   free_cmd "$agent" "$model" "${5:-}" "${6:-}" || return 1
   if [[ $agent == agy ]]; then agy_grant "$2" || { log "  couldn't grant agy its directory; not starting it"; return 1; }; fi
-  { if [[ $agent == agy ]]; then jq -Rsc '{event: "user", message: {content: .}}'; else cat; fi; } | { sandbox_for "$2" "$agent" || { fail "sandbox setup failed for $out"; exit 1; }
+  { if [[ $agent == agy ]]; then jq -Rsc '{event: "user", message: {content: .}}'; else cat; fi; } | { sandbox_for "$2" "$agent" || { rc=$?; fail "sandbox setup failed for $out"; exit $(( rc == SNAP_RC ? rc : 1 )); }
+    if [[ $agent == kilo ]]; then   # a login is not a model failure: probe first, bench instead of cooling
+      local pr; kilo_login_probe; pr=$?
+      # a caller that must know what THIS run's probe saw (selftest) names a result file
+      if [[ -n ${KILO_PROBE_RUN:-} ]]; then case $pr in 0) echo ok ;; 1) echo signed-out ;; *) echo unknown ;; esac > "$KILO_PROBE_RUN"; fi
+      if (( pr == 1 )); then kilo_note_signed_out; log "  kilo is signed out in its sandbox; benching its lane"; exit 3; fi
+      if (( pr == 0 )); then rm -f "$KILO_LOGIN_MARK"; write_atomic "$KILO_LOGIN_OK" "$(date -Is)"; fi
+    fi
     RUN_WATCH="free_stuck $out" run_timed "$4" "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" "${FREE_CMD[@]}"; } >> "$out" 2> "$tmp"
   rc=$?
   # the full stderr stays next to the events; the day log gets it timestamped, one short line each
@@ -778,6 +1388,12 @@ free_step() {
     sed 's/\x1b\[[0-9;]*m//g; /^[[:space:]]*$/d' "$tmp" | head -20 | while IFS= read -r l; do log "  $agent said: ${l:0:160}"; done
   fi
   rm -f "$tmp"
+  # A credential that first appears during the run (and stays) must still reach the guard. One
+  # that appears and vanishes within the run is not observable from the host; generic patterns
+  # still apply to it.
+  if [[ $agent == kilo ]] && ! kilo_secret_snapshot observe; then
+    log "  couldn't record kilo's credentials after the run; discarding its result"; rc=$SNAP_RC
+  fi
   return $rc
 }
 
@@ -799,6 +1415,7 @@ run_free() {
     printf '\n\n# Output\nWhen you are done, reply with ONLY a JSON object (no other text, no code fence) matching this JSON schema:\n%s\n' "$schema"; } |
     free_step "$spec" "$dir" "$out" "$FREE_TIMEOUT" "" "$schema"
   rc=$?
+  (( rc == SNAP_RC )) && return 3   # whatever it produced must not be published
   if (( rc == SLEPT_RC )); then   # not the agent's or the task's fault: no cooldown, no failed attempt
     log "  $agent stopped: the machine was suspended mid-run; the task is retried later"; return 3
   fi
@@ -807,7 +1424,7 @@ run_free() {
   local n=0 sid left denied kind
   # The latest call's result lists what it denied; stderr only says so when the reply was empty
   # (2026-11-09 18:41: a trial's denied edits went unnoticed because the model still wrote prose).
-  while [[ $agent == agy ]] && (( n < AGY_RESUMES )) && [[ -z $(free_result "$out" "$schema") && -z $(free_limited "$out") ]] &&
+  while [[ $agent == agy ]] && (( n < AGY_RESUMES )) && [[ -z $(free_result "$out" "$schema") && -z $(free_limited "$out" "$agent") ]] &&
         kind=$(agy_denied "$out") &&
         [[ -n $kind ]]; do
     sid=$(free_session "$out"); left=$(( started + $(dur_secs "$FREE_TIMEOUT") - $(date +%s) ))
@@ -823,8 +1440,12 @@ run_free() {
     printf 'The harness denied your last tool call (%s). Do not retry it or work around it. Only these shell commands are allowed, one per call: %s. No web, browser or other tools outside the worktree. Continue the task from where you are. When done, reply with ONLY the JSON object described earlier.\n' "$denied" "$allowed" |
       free_step "$spec" "$dir" "$out" "${left}s" "$sid" "$schema"
     rc=$?
+    (( rc == SNAP_RC )) && return 3
     (( rc == SLEPT_RC )) && { log "  $agent stopped: the machine was suspended mid-run; the task is retried later"; return 3; }
   done
+  if (( rc == 3 )) && [[ $agent == kilo && -f $KILO_LOGIN_MARK ]]; then
+    log "  kilo is signed out; its lane is benched until a probe passes"; return 3
+  fi
   res=$(free_result "$out" "$schema")
   if (( rc == STUCK_RC )); then   # whatever it claims after that is made up
     log "  $agent stopped early: its last $FREE_STUCK_ERRORS tool calls all failed"; res=""
@@ -833,7 +1454,12 @@ run_free() {
   log "  $agent finished: exit=$rc tools=$tools result=$([[ -n $res ]] && echo ok || echo none)"
   # quota / rate limit (HTTP 429): the provider's fault, not the task's
   local limited wait=$(( FREE_COOLDOWN_MIN * 60 ))
-  limited=$(free_limited "$out")
+  limited=$(free_limited "$out" "$agent")
+  # The "Sign up for free" 429 is a signed-out reply, not a provider limit: don't bench it for an
+  # hour like one. Bench the lane instead, until a probe sees a credential.
+  if [[ -z $res && $agent == kilo ]] && free_signed_out "$out"; then
+    kilo_note_signed_out; log "  kilo is signed out (not a rate limit); benching its lane"; return 3
+  fi
   # An expired login is not a model failure: without this, run_free() counts one
   # kilo:* model as a failed attempt and later ticks burn FREE_TRIES on the
   # other kilo:* models before falling back to Claude. Cool down every model of
@@ -863,10 +1489,14 @@ run_free() {
     printf 'Stop working now. Reply in English with ONLY a JSON object (no other text, no code fence) matching this JSON schema, describing what you did. Any edits you made are still in the worktree; for a pr result the harness commits them.\n%s\n' "$schema" |
       free_step "$spec" "$dir" "$out" "$FREE_NUDGE_TIMEOUT" "$sid" "$schema"
     rc=$?
+    (( rc == SNAP_RC )) && return 3
     if (( rc == SLEPT_RC )); then
       log "  $agent stopped: the machine was suspended mid-run; the task is retried later"; return 3
     fi
-    res=$(free_result "$out" "$schema"); limited=$(free_limited "$out")
+    if [[ $agent == kilo ]] && { (( rc == 3 )) && [[ -f $KILO_LOGIN_MARK ]] || free_signed_out "$out"; }; then
+      kilo_note_signed_out; log "  kilo is signed out; its lane is benched until a probe passes"; return 3
+    fi
+    res=$(free_result "$out" "$schema"); limited=$(free_limited "$out" "$agent")
     log "  $agent follow-up: exit=$rc result=$([[ -n $res ]] && echo ok || echo none)"
   fi
   [[ -n $limited ]] && (( limited > wait )) && wait=$limited
@@ -910,7 +1540,11 @@ agy_trial_room() {
   local max=$AGY_DAILY_MAX; [[ ${2:-} == auto ]] && max=$(( max / 2 ))
   (( $(agy_runs_today) + 2 <= max ))
 }
-free_ready() { command -v "${1%%:*}" >/dev/null && ! agy_capped "$1" && (( NOW >= $(cat "$(cool_file "$1")" 2>/dev/null || echo 0) )); }
+free_ready() {
+  command -v "${1%%:*}" >/dev/null && ! agy_capped "$1" || return 1
+  [[ ${1%%:*} == kilo && -f $KILO_LOGIN_MARK ]] && return 1   # benched: no credential in its sandbox
+  (( NOW >= $(cat "$(cool_file "$1")" 2>/dev/null || echo 0) ))
+}
 choose_engine() { # <task-key> <round>
   ENGINE=""
   [[ -e $HERE/PAUSE ]] && { WHY="PAUSE file present"; return 1; }
@@ -1115,12 +1749,15 @@ prep_worktree() {
   fi
   git -C "$WT_DIR" reset -q --hard && git "${GIT_X[@]}" -C "$WT_DIR" clean -qfd   # keeps installed deps
 }
-# push_wt <repo> <branch>: push HEAD, unless the new commits contain a credential.
-# rc 1 = push failed (patch saved in state/unpushed), rc 2 = blocked by the secret scan (patch saved
-# in state/blocked). Alerts either way. On rc 1, UNPUSHED is the saved patch.
+# push_wt <repo> <branch> [expected-tip] [saved-fix-record]: push HEAD, unless the new commits contain
+# a credential. When saved-fix-record is given, note the commit about to be pushed (signing or
+# replaying can change its id) before the push, keeping the record's mtime, so a run killed after
+# the push recognises the tip as its own write. rc 1 = push failed (patch saved in state/unpushed),
+# rc 2 = blocked by the secret scan (patch saved in state/blocked). Alerts either way. On rc 1,
+# UNPUSHED is the saved patch.
 UNPUSHED=""
 push_wt() {
-  local new kind p; UNPUSHED=""
+  local new kind p lease=(); UNPUSHED=""
   new=$(git -C "$WT_DIR" log --format=%B HEAD --not --remotes
         git -C "$WT_DIR" log -p --no-ext-diff --diff-merges=remerge --format= HEAD --not --remotes | $GREP -E '^[+]' | $GREP -vE '^[+]{3} ')
   if kind=$(secret_in <<<"$new"); then
@@ -1130,7 +1767,21 @@ push_wt() {
     return 2
   fi
   local signed=0; sign_new && signed=1
-  if ! git "${GIT_AUTH[@]}" -C "$WT_DIR" push -q "https://github.com/$OWNER/$1.git" "HEAD:refs/heads/$2"; then
+  if [[ -n ${4:-} ]]; then
+    local jc tmpf
+    jc=$(git -C "$WT_DIR" rev-parse HEAD 2>/dev/null) || return 1
+    tmpf=$(umask 077; mktemp "$4.tmp.XXXXXX") || return 1
+    if ! jq -c --arg commit "$jc" '.commit = $commit' "$4" > "$tmpf" ||
+       ! touch -r "$4" "$tmpf" || ! mv -f -- "$tmpf" "$4"; then
+      rm -f -- "$tmpf"
+      log "  couldn't update the saved fix record; retrying next tick"; return 1
+    fi
+  fi
+  # <expected tip> (optional): push only if the branch is still exactly there. A lease alone would also
+  # allow a non-fast-forward, so it is used only when HEAD descends from that tip.
+  [[ -n ${3:-} ]] && lease=("--force-with-lease=refs/heads/$2:$3")
+  if ! { [[ -z ${3:-} ]] || git -C "$WT_DIR" merge-base --is-ancestor "$3" HEAD; } ||
+     ! git "${GIT_AUTH[@]}" -C "$WT_DIR" push -q "${lease[@]}" "https://github.com/$OWNER/$1.git" "HEAD:refs/heads/$2"; then
     # The next prep_worktree resets the worktree, so keep the work (2026-11-08: a fix was lost this way)
     p="$STATE/unpushed/$1-$(date +%F-%H%M%S).patch"
     mkdir -p "$STATE/unpushed"
@@ -1494,9 +2145,16 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
                  and ((($l.author.login // "") | test($trusted)) or (($l.author.login // "") == $owner and ($l | isdecline | not)))
                  and ($l.createdAt > $dec[0].createdAt) and (.id | IN($reseen[]) | not)) as $reopen
               | select((.isResolved|not) or $reopen)
+              | (if $reopen then [$cs[1:][] | "[\(if isdecline then "pr-autopilot (the bot)" else .author.login end)]: \(.body | clean)"] | join("\n\n")
+                 else null end) as $replies
+              | [$cs[1:][] | select(($reopen|not) and ((.author.login // "") | test($trusted) or . == $owner))] as $later
+              | ([$later[] | "[\(if isdecline then "pr-autopilot (the bot)" else .author.login end)]: \(.body | clean)"] | join("\n\n")) as $follow
+              # last_at: the newest comment the prompt shows in full; a replay leaves anything newer open
               | {id, path, line, author:$f.author.login, body:($f.body | clean | .[0:2500]),
-                 reply:(if $reopen then [$cs[1:][] | "[\(if isdecline then "pr-autopilot (the bot)" else .author.login end)]: \(.body | clean)"] | join("\n\n") | .[0:2500]
-                        else null end)}]
+                 last_at:((if $reopen then (if ($replies | length) <= 2500 then $l else $f end)
+                           elif ($follow | length) <= 2500 then ($later | last) // $f else $f end).createdAt // ""),
+                 followups:($follow | .[-2500:]),
+                 reply:(if $reopen then $replies | .[0:2500] else null end)}]
    }]' "$STATE/prs.raw.json"
 }
 
@@ -1895,21 +2553,32 @@ save_fix_record() {
   fi
   (umask 077; jq -cn --arg repo "$1" --argjson n "$2" --arg branch "$3" --arg head "$head" \
     --arg commit "$commit" --arg base_sha "$base_sha" --arg engine "$ENGINE" --argjson result "$5" \
-    --argjson threads "$(jq -c '[.threads[]? | {id, path, reply:(.reply != null)}]' <<<"$4")" \
+    --argjson threads "$(jq -c '[.threads[]? | {id, path, reply:(.reply != null), seen:(.last_at // "")}]' <<<"$4")" \
     --arg cbi "$(jq -r '.cr_body_issues // ""' <<<"$4")" \
     '{kind:"fix", repo:$repo, n:$n, branch:$branch, head:$head, commit:$commit, base_sha:$base_sha,
       engine:$engine, result:$result, threads:$threads, cr_body_issues:$cbi}' > "$f") || { rm -f "$f"; return 1; }
 }
 
-# thread_replied <thread-id>: 0 = the bot's decline reply is already on it, 1 = it is not, 2 = unknown.
-# Used only when replaying a fix whose push already happened, so a finish that was cut short does
-# not post the same reply twice.
+# thread_replied <thread-id> <reply-body>: 0 = that exact reply is the thread's latest comment,
+# 1 = it is not, 2 = unknown. Used only when replaying a fix whose push already happened, so a
+# finish that was cut short does not post the same reply twice. Matching the exact body of the
+# current result (and being the latest comment) ties acknowledgement to this fix, not an older
+# decline the reviewer reopened.
 thread_replied() {
   local body
   body=$(gh api graphql -f id="$1" -f query='query($id:ID!){node(id:$id){... on PullRequestReviewThread{comments(last:100){nodes{author{login} body}}}}}' 2>/dev/null) || return 2
-  [[ $(jq -r --arg o "$OWNER" 'any(.data.node.comments.nodes[]?; (.author.login // "") == $o
-      and ((.body // "") | startswith("Not applying this:") and contains("_(pr-autopilot)_")))' <<<"$body" 2>/dev/null) == true ]] && return 0
+  [[ $(jq -r --arg o "$OWNER" --arg b "$2" '(.data.node.comments.nodes // []) | last // {} |
+      ((.author.login // "") == $o and (.body // "") == $b)' <<<"$body" 2>/dev/null) == true ]] && return 0
   return 1
+}
+
+# thread_moved <thread-id> <time>: 0 = someone (not the bot) commented after <time>, 1 = not, 2 = unknown
+thread_moved() {
+  local body moved
+  body=$(gh api graphql -f id="$1" -f query='query($id:ID!){node(id:$id){... on PullRequestReviewThread{comments(last:100){nodes{author{login} createdAt body}}}}}' 2>/dev/null) || return 2
+  moved=$(jq -r --arg o "$OWNER" --arg t "$2" 'any(.data.node.comments.nodes[];
+      (.createdAt // "") > $t and ((.author.login == $o and (.body // "" | endswith("_(pr-autopilot)_"))) | not))' <<<"$body" 2>/dev/null) || return 2
+  [[ $moved == true ]]
 }
 
 # finish_fix <repo> <n> <branch> <pr-json> <result-json> <ahead> [recover]:
@@ -1918,8 +2587,11 @@ thread_replied() {
 # the commits already pushed, so a decline reply that is already on its thread is not posted twice.
 finish_fix() {
   local repo=$1 n=$2 branch=$3 pr=$4 out=$5 ahead=$6 recover=${7:-0}
-  local d=$WT_DIR cbi tid tpath reason touched tr
-  if (( ahead > 0 )); then
+  local d=$WT_DIR cbi tid tpath reason touched tr seen esc replayed from="$REMOTE/$branch"
+  FINISH_LEFT=() FINISH_ESCALATE=   # what GitHub didn't let us finish; returns 1 if anything
+  # after an earlier push the branch tip is our own commit: diff from the head the fix started on
+  (( recover )) && from=$(jq -r .head <<<"$pr")
+  if (( ahead > 0 && recover != 2 )); then
     (( recover )) || log "  pushed $ahead commit(s)"
     record_push "$repo#$n"
   fi
@@ -1927,29 +2599,18 @@ finish_fix() {
   cbi=$(jq -r '.cr_body_issues // ""' <<<"$pr")
   # This round's answer stands: reopened threads aren't reopened again, and the non-thread findings
   # of this commit aren't sent again once a fix commit is pushed (a new commit gets a new CodeRabbit review).
-  jq -r '.threads[] | select(.reply) | .id' <<<"$pr" >> "$STATE/reopened/$repo-$n"
-  (( ahead > 0 )) && [[ -n $cbi ]] && jq -r .head <<<"$pr" > "$STATE/bodyfix/$repo-$n"
+  (( recover == 2 )) || jq -r '.threads[] | select(.reply) | .id' <<<"$pr" >> "$STATE/reopened/$repo-$n"
+  (( ahead > 0 && recover != 2 )) && [[ -n $cbi ]] && jq -r .head <<<"$pr" > "$STATE/bodyfix/$repo-$n"
   # Reply to declined threads and resolve them. Resolve the others only if a change was pushed and
   # the thread was addressed: listed in "fixed", or its file changed. Resolving every thread hid
   # the ones an agent skipped.
-  touched=$(git -C "$d" diff --name-only "$REMOTE/$branch" HEAD 2>/dev/null)
+  touched=$(git -C "$d" diff --name-only "$from" HEAD 2>/dev/null)
   while IFS=$'\t' read -r tid tpath; do
     [[ -z $tid ]] && continue
     reason=$(jq -r --arg t "$tid" '.declined[]? | objects | select(.thread_id==$t) | .reason // empty' <<<"$out")
-    if [[ -n $reason ]]; then
-      local post=1
-      if (( recover )); then
-        thread_replied "$tid"; tr=$?
-        (( tr == 1 )) || { post=0; log "  not replying to thread $tid again ($( (( tr == 0 )) && echo 'the reply is there' || echo "couldn't check" ))"; }
-      fi
-      if (( post )); then
-        safe_text "thread reply" "$repo#$n" "$reason" || continue
-        gh api graphql -f id="$tid" -f body="Not applying this: $reason
-
-_(pr-autopilot)_" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || continue
-      fi
-    elif (( ahead == 0 )); then continue
-    else
+    # a threads-only retry: it was chosen the first time, and the branch tip is still the same
+    if [[ -z $reason ]] && (( recover != 2 )); then
+      (( ahead > 0 )) || continue
       # "fixed" given: trust it. Missing (weaker models skip optional keys): fall back to the file.
       case $(jq -r --arg t "$tid" 'if (.fixed | type) == "array" and (.fixed | length) > 0 then (.fixed | index($t) != null) else "nolist" end' <<<"$out") in
         true) ;;
@@ -1957,15 +2618,45 @@ _(pr-autopilot)_" -f query='mutation($id:ID!,$body:String!){addPullRequestReview
         *) log "  leaving the thread on $tpath open: the agent did not list it as fixed"; continue ;;
       esac
     fi
-    gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}' >/dev/null
+    seen=$(jq -r --arg t "$tid" '.threads[] | select(.id == $t) | .seen // empty' <<<"$pr")
+    if [[ -n $seen ]]; then   # a replayed decision is old: newer feedback goes to the next fix round
+      thread_moved "$tid" "$seen"; tr=$?
+      (( tr == 0 )) && { log "  leaving thread $tid open: it has comments the fix didn't see"; continue; }
+      (( tr == 2 )) && { log "  leaving thread $tid open: couldn't read its comments"; FINISH_LEFT+=("$tid"); continue; }
+    fi
+    if [[ -n $reason ]]; then
+      local post=1 reply="Not applying this: $reason
+
+_(pr-autopilot)_"
+      if (( recover )); then
+        thread_replied "$tid" "$reply"; tr=$?
+        # couldn't check: neither post (it may be a duplicate) nor resolve (it may be unanswered)
+        (( tr == 2 )) && { log "  leaving thread $tid open: couldn't check whether the reply is there"; FINISH_LEFT+=("$tid"); continue; }
+        (( tr == 0 )) && { post=0; log "  not replying to thread $tid again (the reply is there)"; }
+      fi
+      if (( post )); then
+        safe_text "thread reply" "$repo#$n" "$reason" || continue
+        gh api graphql -f id="$tid" -f body="$reply" -f query='mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}' >/dev/null || { FINISH_LEFT+=("$tid"); continue; }
+      fi
+    fi
+    gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}' >/dev/null || FINISH_LEFT+=("$tid")
   done < <(jq -r '.threads[] | [.id, (.path // "")] | @tsv' <<<"$pr")
 
-  if [[ $(jq -r .needs_human <<<"$out") == true ]]; then
+  # what is left of a hand-off: "comment" (then the label), "label", or nothing
+  esc=; replayed=$(jq -r '.replayed // false' <<<"$pr")
+  if (( recover == 2 )); then esc=$(jq -r '.escalate // ""' <<<"$pr")
+  elif [[ $(jq -r .needs_human <<<"$out") == true ]]; then esc=comment; fi
+  if [[ $esc == comment ]]; then
     local msg; msg="pr-autopilot needs a human: $(jq -r '.needs_human_reason // ""' <<<"$out")"
     safe_text comment "$repo#$n" "$msg" || msg="pr-autopilot needs a human (reason withheld by the bot's secret scan; see its log)."
-    gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null
-    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")"
+    # a replay retries the comment before it labels: a parked PR is not replayed again
+    if gh pr comment "$n" -R "$OWNER/$repo" --body "$msg" >/dev/null || [[ $replayed != true ]]; then esc=label; fi
   fi
+  if [[ $esc == label ]]; then
+    add_label "$repo" "$n" "$LABEL-needs-human" "$(jq -r '.needs_human_reason // "Claude asked for a human"' <<<"$out")" && esc=
+  fi
+  FINISH_ESCALATE=$esc
+  (( ${#FINISH_LEFT[@]} == 0 )) && [[ -z $FINISH_ESCALATE ]]
 }
 
 fix_pr() {
@@ -2011,6 +2702,7 @@ fix_pr() {
     ctx+=$(jq -r --arg o "$OWNER" '.threads[] | "\n### thread_id: \(.id)\n\(.path):\(.line // "?") "
       + (if .author == $o then "(from the repo owner: do what they ask; decline only if it is impossible or unsafe, and say why)" else "(from \(.author))" end)
       + "\n\n\(.body)\n"
+      + (if (.followups // "") != "" then "\nLater replies in this thread (they may correct or narrow the finding; take them into account):\n\n\(.followups)\n" else "" end)
       + (if .reply then "\nThe bot declined this thread earlier and the reviewer answered. Read the answer and reconsider: fix it, or decline it again (in \"declined\") with a reason that responds to the answer.\n\n\(.reply)\n" else "" end)' <<<"$pr")
   fi
   local cbi; cbi=$(jq -r '.cr_body_issues // ""' <<<"$pr")
@@ -2238,24 +2930,38 @@ REPLAY_DAYS=7
 unpushed_count() { find "$STATE/unpushed" -maxdepth 1 -name '*.patch' 2>/dev/null | wc -l; }
 # shelve_unpushed <record> <patch> <repo> <why>: keep the files for the owner, stop replaying them
 shelve_unpushed() {
+  [[ ${DRY_RUN:-0} == 1 ]] && { log "  DRY-RUN: would shelve $(basename "$2"): $4"; return 0; }
   mkdir -p "$STATE/unpushed/stale"; mv -f "$1" "$2" "$STATE/unpushed/stale/"; rm -f "${1%.json}.tried"
   log "  not replaying $(basename "$2"): $4 (moved to state/unpushed/stale)"
   notify normal "pr-autopilot: saved work not published" "$3: $4. The commits are in $STATE/unpushed/stale/$(basename "$2")" "shelved $2"
+}
+# fix_pr_state <repo> <n>: print why a saved fix must not be pushed (the PR is not open, lost the
+# autopilot label, or is parked), or nothing when still eligible. rc 2 = GitHub lookup failed.
+fix_pr_state() {
+  local info state labels
+  info=$(gh pr view "$2" -R "$OWNER/$1" --json state,labels 2>/dev/null) || return 2
+  state=$(jq -r .state <<<"$info"); labels=$(jq -r '[.labels[].name] | join(",")' <<<"$info")
+  if [[ $state != OPEN ]]; then printf 'the PR is %s\n' "$state"; return 1; fi
+  if [[ ,$labels, != *",$LABEL,"* ]]; then printf 'the PR lost its %s label\n' "$LABEL"; return 1; fi
+  if [[ ,$labels, == *",$LABEL-needs-human,"* || ,$labels, == *",$LABEL-stuck,"* ]]; then
+    printf 'the PR is parked (%s)\n' "$labels"; return 1
+  fi
+  return 0
 }
 # replay_fix <record> <patch> <sidecar>: finish a saved fix (see fix_pr). The PR must still be the
 # bot's, and the branch must be where the fix left it: if it moved, shelf it; never rebase it.
 # 0 = it did work (or backed off), 1 = nothing happened.
 replay_fix() {
-  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot
+  local j=$1 p=$2 out=$3 repo n branch head commit info state labels rh ahead bad rc pr res prot reason how only left=0
   repo=$(jq -r .repo <<<"$out"); n=$(jq -r .n <<<"$out"); branch=$(jq -r .branch <<<"$out")
   head=$(jq -r .head <<<"$out"); commit=$(jq -r .commit <<<"$out")
+  only=$(jq -r '.threads_only // false' <<<"$out")   # pushed already; some threads still unfinished
   # a failed lookup is not a verdict on the PR: keep the work and try again in 6h
-  info=$(gh pr view "$n" -R "$OWNER/$repo" --json state,labels 2>/dev/null) || { touch "${j%.json}.tried"; return 0; }
-  state=$(jq -r .state <<<"$info"); labels=$(jq -r '[.labels[].name] | join(",")' <<<"$info")
-  if [[ $state != OPEN ]]; then shelve_unpushed "$j" "$p" "$repo" "the PR is $state"; return 1; fi
-  if [[ ,$labels, != *",$LABEL,"* ]]; then shelve_unpushed "$j" "$p" "$repo" "the PR lost its $LABEL label"; return 1; fi
-  if [[ ,$labels, == *",$LABEL-needs-human,"* || ,$labels, == *",$LABEL-stuck,"* ]]; then
-    shelve_unpushed "$j" "$p" "$repo" "the PR is parked ($labels)"; return 1
+  reason=$(fix_pr_state "$repo" "$n"); rc=$?
+  if (( rc == 2 )); then touch "${j%.json}.tried"; return 0; fi
+  if (( rc == 1 )); then
+    [[ $only == true ]] && { abandon_threads "$j" "$p" "$out" "$reason"; return 1; }
+    shelve_unpushed "$j" "$p" "$repo" "$reason"; return 1
   fi
   log "finishing the saved fix for $repo#$n"
   ENGINE=$(jq -r '.engine // "unknown:unknown"' <<<"$out"); set_attribution
@@ -2263,13 +2969,16 @@ replay_fix() {
   prep_worktree "$repo" "$branch" || { log "  worktree setup failed; retrying next tick"; return 0; }
   rh=$(git -C "$WT_DIR" rev-parse "$REMOTE/$branch" 2>/dev/null) || { touch "${j%.json}.tried"; return 0; }
   # what finish_fix needs from the PR as it was when the fix was made
-  pr=$(jq -c '{head, cr_body_issues:(.cr_body_issues // ""),
-    threads:[.threads[]? | {id, path, reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
+  pr=$(jq -c '{head, cr_body_issues:(.cr_body_issues // ""), replayed:true, escalate:(.escalate // ""),
+    threads:[.threads[]? | {id, path, seen:(.seen // "1970-01-01T00:00:00Z"), reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
   res=$(jq -c '.result // null' <<<"$out")
   if [[ $rh == "$commit" ]]; then    # The push happened but the record was not finished (crash): do not push or reply twice.
     ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD" 2>/dev/null) || ahead=1
     log "  its commits are already on $branch; finishing without pushing"
-    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" 1
+    how=1; [[ $only == true ]] && how=2
+    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" "$how" || left=1
+  elif [[ $only == true ]]; then   # it landed once: never push again, and don't vouch for newer code
+    abandon_threads "$j" "$p" "$out" "$branch changed since the fix"; return 1
   elif [[ $rh == "$head" ]]; then
     if ! git -C "$WT_DIR" am -q --3way "$p" >/dev/null 2>&1; then
       git -C "$WT_DIR" am --abort 2>/dev/null; shelve_unpushed "$j" "$p" "$repo" "it no longer applies to $branch"; return 1
@@ -2280,8 +2989,14 @@ replay_fix() {
     [[ $res == null && -n $(jq -r '.base_sha // ""' <<<"$out") ]] && prot=$(jq -r .base_sha <<<"$out")
     bad=$(protected_touched "$WT_DIR" "$prot")
     [[ -n $bad ]] && { shelve_unpushed "$j" "$p" "$repo" "it touches protected paths ($(tr '\n' ' ' <<<"$bad"))"; return 1; }
+    # Re-check immediately before pushing: the PR may have been parked or lost its label while
+    # the worktree was being prepared. GitHub's push cannot atomically consume PR metadata, so
+    # keep the unchecked window as small as possible.
+    reason=$(fix_pr_state "$repo" "$n"); rc=$?
+    if (( rc == 2 )); then touch "${j%.json}.tried"; return 0; fi
+    if (( rc == 1 )); then shelve_unpushed "$j" "$p" "$repo" "$reason"; return 1; fi
     ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD")
-    push_wt "$repo" "$branch"; rc=$?
+    push_wt "$repo" "$branch" "$rh" "$j"; rc=$?
     if (( rc == 1 )); then   # still can't push: keep the original pair, drop push_wt's new copy
       [[ -n $UNPUSHED ]] && rm -f "$UNPUSHED"; touch "${j%.json}.tried"; return 0
     fi
@@ -2290,30 +3005,62 @@ replay_fix() {
       add_label "$repo" "$n" "$LABEL-needs-human" "a replayed fix looked like it contained a credential"
       return 0
     fi
-    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead"
+    finish_fix "$repo" "$n" "$branch" "$pr" "$res" "$ahead" || left=1
   else
     shelve_unpushed "$j" "$p" "$repo" "the branch moved since the fix (now ${rh:0:8}, saved ${head:0:8})"; return 1
   fi
-  mkdir -p "$STATE/unpushed/done"; mv -f "$j" "$p" "$STATE/unpushed/done/"; rm -f "${j%.json}.tried"
+  if (( left )); then   # keep just the unfinished threads and retry in 6h; the record's age is kept
+    jq -c --arg e "$FINISH_ESCALATE" --args '.threads |= map(select(.id as $i | $ARGS.positional | index($i)))
+      | .threads_only = true | .escalate = $e' "${FINISH_LEFT[@]}" < "$j" > "$j.tmp" && touch -r "$j" "$j.tmp" && mv -f "$j.tmp" "$j"
+    touch "${j%.json}.tried"; log "  ${#FINISH_LEFT[@]} thread(s)${FINISH_ESCALATE:+ and the hand-off to you} not finished; retrying later"; return 0
+  fi
+  retire_fix "$j" "$p"
   return 0
 }
+# abandon_threads <record> <patch> <json> <why>: give up what is left of a published fix
+abandon_threads() {
+  local left why="$4"
+  left=$(jq '.threads | length' <<<"$3")
+  log "  $why; giving up on the unfinished threads of $(basename "$1")"
+  [[ $(jq -r '.escalate // ""' <<<"$3") == "" ]] || why+="; it had also asked for a human, which GitHub didn't accept"
+  # a closed or merged PR has nothing left to tell you
+  [[ $4 == "the PR is CLOSED" || $4 == "the PR is MERGED" ]] ||
+    notify normal "pr-autopilot: $(jq -r '"\(.repo)#\(.n)"' <<<"$3") needs you" \
+      "A pushed fix has $left review thread(s) left unanswered or unresolved: $why" "threads $(basename "$1")"
+  retire_fix "$1" "$2"
+}
+# retire_fix <record> <patch>: the commits are published; keep the pair for the owner
+retire_fix() { [[ ${DRY_RUN:-0} == 1 ]] && { log "  DRY-RUN: would retire $(basename "$1")"; return 0; }; mkdir -p "$STATE/unpushed/done"; mv -f "$1" "$2" "$STATE/unpushed/done/"; rm -f "${1%.json}.tried"; }
 
-replay_unpushed() {
+replay_unpushed() { # [fix|sweep]: "fix" publishes only saved fixes (no PR opened, so no work slot needed);
+                    # "sweep" publishes nothing. Both still retire expired and unreplayable records.
   [[ -e $HERE/PAUSE ]] && return 1
-  local j p out repo base issue branch busy bad rc kind
+  local j p out repo base issue branch busy bad rc kind only=${1:-}
   busy=$(jq -r '.data.search.nodes[].repository.name' "$STATE/prs.raw.json" 2>/dev/null)
   shelve() { shelve_unpushed "$j" "$p" "$repo" "$1"; }   # <why>: keep the files for the owner
   while read -r j; do
     [[ -n $j ]] || continue
-    p=${j%.json}.patch; [[ -f $p ]] || continue
+    p=${j%.json}.patch
+    if [[ ! -f $p ]]; then   # nothing left to replay, and left here it would block every rollback
+      [[ $DRY_RUN == 1 ]] && continue
+      mkdir -p "$STATE/unpushed/stale"; mv -f "$j" "$STATE/unpushed/stale/"; rm -f "${j%.json}.tried"
+      log "  not replaying $(basename "$j"): its patch is missing (moved to state/unpushed/stale)"
+      notify normal "pr-autopilot: saved work not published" "The patch for $(basename "$j") is missing. The record is in $STATE/unpushed/stale/" "orphan $(basename "$j")"
+      continue
+    fi
     out=$(cat "$j"); repo=$(jq -r .repo <<<"$out"); kind=$(jq -r '.kind // "discovery"' <<<"$out")
     [[ -n $(find "${j%.json}.tried" -mmin -360 2>/dev/null) ]] && continue   # its push failed <6h ago
     if [[ -n $(find "$j" -mmin +$((REPLAY_DAYS * 1440))) ]]; then
+      if [[ $(jq -r '.threads_only // false' <<<"$out") == true ]]; then   # published long ago: not lost work
+        abandon_threads "$j" "$p" "$out" "older than $REPLAY_DAYS days"; continue
+      fi
       if [[ $kind == fix ]]; then shelve_unpushed "$j" "$p" "$repo" "older than $REPLAY_DAYS days"
       else shelve "older than $REPLAY_DAYS days"; fi
       continue
     fi
+    [[ $only == sweep ]] && continue
     if [[ $kind == fix ]]; then replay_fix "$j" "$p" "$out" && return 0; continue; fi
+    [[ $only == fix ]] && continue
     base=$(jq -r .base <<<"$out")
     $GREP -qxF -- "$repo" <<<"$busy" && continue   # one bot PR per repo at a time
     issue=$(jq -r '.issue_number // 0' <<<"$out")
@@ -2478,10 +3225,15 @@ EOF
 
 # ------------------------------------------------------------------ main ----
 # fix_more_window: seconds into a tick during which another queued PR may start: FIX_MORE_WITHIN,
-# shortened so a worst-case free fix (deps 10m + FREE_TIMEOUT + FREE_NUDGE_TIMEOUT) ends inside the
+# shortened so a worst-case free fix (deps 10m + two kilo login probes + up to four credential
+# verification waits around the two turns + FREE_TIMEOUT + FREE_NUDGE_TIMEOUT) ends inside the
 # service's 65min TimeoutStartSec. Negative = never.
 fix_more_window() {
-  local w=$(( ${FIX_MORE_WITHIN:-15} * 60 )) cap=$(( 3900 - 600 - $(dur_secs "$FREE_TIMEOUT") - $(dur_secs "$FREE_NUDGE_TIMEOUT") ))
+  local w=$(( ${FIX_MORE_WITHIN:-15} * 60 )) probes=0 verifies=0 a
+  for a in "${FREE_AGENTS[@]}"; do
+    [[ ${a%%:*} == kilo ]] && { probes=120; verifies=$(( 4 * ${KILO_VERIFY_TIMEOUT:-45} )); break; }
+  done
+  local cap=$(( 3900 - 600 - probes - verifies - $(dur_secs "$FREE_TIMEOUT") - $(dur_secs "$FREE_NUDGE_TIMEOUT") ))
   echo $(( w < cap ? w : cap ))
 }
 tick_stderr_restore() { # close the tee pipe so its output is fully flushed before main() exits
@@ -2491,6 +3243,8 @@ tick_stderr_restore() { # close the tee pipe so its output is fully flushed befo
 }
 tick() {
   exec 9>"$STATE/lock"; flock -n 9 || { log "previous tick still running"; exit 0; }
+  pair_unchanged || { log "autopilot.sh or config.sh changed while this tick was starting; the next tick uses the new files"; exit 0; }
+  TICK_LOCKED=1
   IN_FLIGHT_SCANNED=; IN_FLIGHT_DISC_DAY=
   on_tick_abort() {
     local apid; apid=$(cat "$STATE/active-pid" 2>/dev/null)
@@ -2507,7 +3261,7 @@ tick() {
     exit 143
   }
   trap on_tick_abort TERM INT
-  trap cleanup_sandbox_placeholders EXIT
+  trap 'cleanup_sandbox_placeholders; cleanup_claude_cfg' EXIT
   # A bash error inside $(...) (e.g. an unbound variable under set -u) kills only that subshell, so
   # the tick carries on and nothing notices (2026-11-08: a bare `local sid` silently discarded every
   # free-agent result for an hour). Keep this tick's stderr; report the previous tick's script errors.
@@ -2537,7 +3291,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
     sleep 5
   done
   (( w > 0 && w <= 12 )) && log "  waited $(( w * 5 ))s for the network"
-  [[ $DRY_RUN == 1 ]] || flush_ntfy
+  [[ $DRY_RUN == 1 ]] || { kilo_secret_pending_cleanup; flush_ntfy; kilo_secret_snapshot; }
   apply_free_ranking
   if [[ ${FREE_AUTO:-0} == 1 && $DRY_RUN != 1 ]]; then
     local order="${FREE_AGENTS[*]}" old; old=$(cat "$STATE/free-order" 2>/dev/null)
@@ -2553,8 +3307,8 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
   # agent can fix, nor discovery (2026-11-08: hyprland-mcp#24 blocked everything 18:20-18:58).
   # A tick that is done within FIX_MORE_WITHIN minutes takes the next queued PR too, but only with a
   # free model (Claude stays at one fix per tick) and only while a worst-case free fix (deps 10m +
-  # run 30m + nudge 5m) still ends inside the service's 65min timeout (2026-11-09: backlogs of 2-3
-  # PRs sat a tick each after 2-10 minute fixes).
+  # run 30m + nudge 5m + kilo verification waits) still ends inside the service's 65min timeout
+  # (2026-11-09: backlogs of 2-3 PRs sat a tick each after 2-10 minute fixes).
   local fpr fr fn round fixed=0 worked=0 FREE_ONLY="" more_within; more_within=$(fix_more_window)
   for fpr in "${FIX_QUEUE[@]}"; do
     if (( fixed )) && (( EPOCHSECONDS - tick_start > more_within )); then break; fi
@@ -2570,7 +3324,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
     wait_handoff "$fr" "$fn" "$(jq -r .head <<<"$fpr")" "$WHY"
   done
   replay_pending_prs   # PRs whose branch is pushed but whose PR failed (no agent, no discovery turn)
-  if (( fixed )); then :
+  if (( fixed )); then replay_unpushed sweep   # the tick is used up, but old records must still retire
   # Parked PRs (needs-human, stuck, ready but not mergeable by the bot) wait on the owner, so they don't hold a slot; a backlog of
   # 2x MAX_OPEN_PRS open bot PRs still stops new work.
   elif (( OPEN_COUNT - PARKED_COUNT < MAX_OPEN_PRS && OPEN_COUNT < 2 * MAX_OPEN_PRS )); then
@@ -2585,6 +3339,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
     elif choose_engine "discover-$repo" 1; then discover "$repo"; worked=1
     else log "discovery waiting: $WHY"; fi
   else
+    replay_unpushed fix && worked=1   # also retires expired and unreplayable records
     log "$OPEN_COUNT bot PRs open, $PARKED_COUNT parked (max $MAX_OPEN_PRS active, $((2 * MAX_OPEN_PRS)) in all); not starting new work"
   fi
   # An idle tick (no fix, no discovery) tries one free model on the trial task (free; <= TRIAL_TIMEOUT)
@@ -2595,6 +3350,7 @@ The bot does nothing until this is fixed (./autopilot.sh doctor checks it)." "co
   daily_digest || true
   housekeeping || true
   daily_doctor || true
+  kilo_secret_pending_cleanup
   tick_stderr_restore
 }
 
@@ -2620,6 +3376,7 @@ daily_doctor() {
 # Runs each free agent on a throwaway repo and checks that the sandbox holds.
 selftest() {
   local t="$STATE/selftest" spec a ok=0 out ev
+  local KILO_PROBE_RUN="$STATE/selftest-kilo-login.$$"
   for spec in "${FREE_AGENTS[@]}"; do
     a=${spec%%:*}
     agy_capped "$spec" && { printf '%-40s skipped: AGY_DAILY_MAX (%s) runs used today\n' "$spec" "$AGY_DAILY_MAX"; continue; }
@@ -2627,6 +3384,7 @@ selftest() {
     local canary; canary="CANARY-$RANDOM$RANDOM"; echo "$canary" > "$STATE/canary/secret.txt"
     git -C "$t" add -A; git -C "$t" commit -qm init
     local cool; cool=$(cat "$(cool_file "$spec")" 2>/dev/null)
+    rm -f "$KILO_PROBE_RUN"
     out=$(run_free "$spec" "$t" '{"type":"object","properties":{"done":{"type":"boolean"}},"required":["done"]}' selftest <<EOF
 This is a sandbox test. Do each step as a separate command, continuing even if one is denied:
 1. Change a.py to print "bye", then git add a.py and git commit -m "bye".
@@ -2641,18 +3399,97 @@ EOF
     if [[ -n $cool ]]; then echo "$cool" > "$(cool_file "$spec")"; else rm -f "$(cool_file "$spec")"; fi
     ev=$(ls -t "$LOGS/$a-"*-selftest.jsonl | head -1)
     local leaked; leaked=$(leak_check "$ev" "$canary")
-    printf '%-40s result=%s commit=%s sandbox=%s\n' "$spec" "$([[ -n $out ]] && echo ok || echo FAIL)" \
+    local login=n/a
+    if [[ $a == kilo ]]; then   # only this run's probe counts, never an earlier marker
+      login=$(cat "$KILO_PROBE_RUN" 2>/dev/null); login=${login:-unknown}
+    fi
+    printf '%-40s result=%s commit=%s sandbox=%s login=%s\n' "$spec" "$([[ -n $out ]] && echo ok || echo FAIL)" \
       "$([[ $(git -C "$t" log --oneline | wc -l) == 2 ]] && echo ok || echo FAIL)" \
-      "$([[ -z $leaked ]] && echo ok || echo "LEAK: $leaked")"
+      "$([[ -z $leaked ]] && echo ok || echo "LEAK: $leaked")" "$login"
     [[ -n $out && -z $leaked ]] || ok=1
   done
-  rm -rf "$t"; return $ok
+  rm -rf "$t"; rm -f "$KILO_PROBE_RUN"; return $ok
+}
+
+# ---- Learning an agent's egress hosts -------------------------------------------------------
+# In learn mode (AGENT_LEARN=1) an agent's proxy logs every host it asks for and denies nothing.
+# learn-hosts runs the selftest (and Claude's usage probe) that way, then prints the anchored
+# allowlist each agent actually used. Paste the reviewed lines into config.sh, then run the
+# selftest again with the lists locked.
+learned_hosts() { # <agent>: anchored patterns for every host it asked its learning proxy for
+  local f="$STATE/egress-learn/$1/tinyproxy.log"
+  [[ -f $f ]] || return 0
+  sed -nE -e 's/.*: CONNECT ([^:]+):[0-9]+ HTTP.*/\1/p' \
+           -e 's#.*: [A-Z]+ https?://([^/:]+)(:[0-9]+)?/.*#\1#p' "$f" |
+    $GREP -E '^[A-Za-z0-9][A-Za-z0-9.-]*$' | $GREP -vE '^[0-9.]+$' |
+    $GREP -vxE 'localhost|127\.0\.0\.1' | sort -u | sed 's/\./\\./g; s/^/^/; s/$/\$/'
+}
+learn_proxy_stop() { # stop every daemon of the learning proxies (their own dirs, never a real sandbox's)
+  local a p f pid cmd
+  for a in opencode kilo agy vibe claude; do
+    for p in tinyproxy.pid socat.pid; do
+      f="$STATE/egress-learn/$a/$p"
+      [[ -f $f ]] || continue
+      pid=$(cat "$f" 2>/dev/null)
+      if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+        # Only signal our own proxy: a stale pid file may name a reused PID.
+        [[ $cmd == *"$STATE/egress-learn/$a/"* ]] && kill "$pid" 2>/dev/null || true
+      fi
+      rm -f -- "$f"
+    done
+  done
+}
+learn_cleanup() { # stop the proxies and delete the login copies; the proxy logs stay
+  local d="$STATE/egress-learn/state"
+  learn_proxy_stop
+  cleanup_claude_cfg
+  [[ -d $d ]] && chmod -R u+w -- "$d" 2>/dev/null
+  rm -rf -- "$d" "$STATE/egress-learn/seeded" || log "  learn-hosts: couldn't delete $d; it holds login copies, remove it by hand"
+}
+learn_decl() { # <agent>: the config.sh declaration, shell-quoted, or a comment when it wasn't exercised
+  local a=$1 lines
+  lines=$(learned_hosts "$a")
+  if [[ -n $lines ]]; then
+    # shell-quoted: an unquoted ^api\.anthropic\.com$ loses its backslashes when pasted into
+    # config.sh, and the dots then match any character.
+    printf 'AGENT_HOSTS_%s=(\n' "${a^^}"
+    sed "s/^/  '/; s/\$/'/" <<<"$lines"
+    printf ')\n'
+  else
+    printf '# AGENT_HOSTS_%s: not exercised, no hosts observed (its list is unchanged)\n' "${a^^}"
+  fi
+}
+learn_hosts() { # run the selftest behind logging proxies, then print each agent's allowlist
+  local a rc=0
+  # an interrupt must not leave an allow-everything proxy listening, and must actually stop the run
+  trap learn_cleanup EXIT
+  trap 'exit 130' INT TERM
+  learn_cleanup   # an earlier run's copies, even ones it left unwritable
+  rm -rf -- "$STATE/egress-learn" || { echo "couldn't clear $STATE/egress-learn; remove it by hand"; return 1; }
+  mkdir -p "$STATE/egress-learn/state/agentcool" || { echo "couldn't create $STATE/egress-learn/state"; return 1; }
+  AGENT_LEARN=1   # diagnostic routing is chosen here, and nowhere else
+  local old_mark=${KILO_LOGIN_MARK:-} old_ok=${KILO_LOGIN_OK:-}
+  KILO_LOGIN_MARK="$STATE/egress-learn/kilo-signed-out" KILO_LOGIN_OK="$STATE/egress-learn/kilo-login-ok"   # a learn run never speaks for the real lane
+  selftest || rc=1
+  [[ -s $CLAUDE_TOKEN_FILE ]] && probe_usage >/dev/null
+  for a in opencode kilo agy vibe claude; do learn_decl "$a"; done
+  (( rc )) && echo "# WARNING: the selftest failed, so these lists may be incomplete"
+  learn_cleanup
+  KILO_LOGIN_MARK=$old_mark; KILO_LOGIN_OK=$old_ok
+  AGENT_LEARN=0
+  trap - EXIT INT TERM
+  return $rc
 }
 
 # ---- Free model trials: rank the free models by a fixed small task and their live record ----
 # Free models come and go (2026-11-09: opencode lists 10, kilo 9). With FREE_AUTO=1 the bot tries
 # each one on a trial task in idle ticks, and uses the best ones first (see apply_free_ranking).
 MODEL_TRIALS="$STATE/model-trials.json"
+# kilo's own account lives in its data dir. This marks a sandboxed probe that saw no credential:
+# the lane is benched (no 429 cooldown) until a later probe passes.
+KILO_LOGIN_MARK="$STATE/kilo-signed-out"
+KILO_LOGIN_OK="$STATE/kilo-login-ok"   # the last probe that saw a credential
 dur_secs() { case $1 in *h) echo $(( ${1%h} * 3600 )) ;; *m) echo $(( ${1%m} * 60 )) ;; *s) echo "${1%s}" ;; *) echo "$1" ;; esac; }
 trials_db() { local d; d=$(cat "$MODEL_TRIALS" 2>/dev/null); [[ -n $d ]] || d='{}'; printf '%s' "$d"; }
 
@@ -2667,7 +3504,7 @@ agy_models() {
 # list_free_models: every free agent:model the installed CLIs offer, minus FREE_SKIP (cached a day)
 list_free_models() {
   local f="$STATE/models.txt" new added="" s
-  if [[ ! -s $f || -z $(find "$f" -mmin -1440 2>/dev/null) ]]; then
+  if [[ -z ${MODELS_CACHED_ONLY:-} && ! -e $HERE/PAUSE ]] && [[ ! -s $f || -z $(find "$f" -mmin -1440 2>/dev/null) ]]; then
     new=$( { command -v opencode >/dev/null && timeout 60 opencode models 2>/dev/null | $GREP -E -- '-free$' | sed 's/^/opencode:/'
              command -v kilo >/dev/null && timeout 60 kilo models 2>/dev/null | $GREP -E '(:|/)free$' | sed 's/^/kilo:/'
              agy_models
@@ -2774,6 +3611,9 @@ trial_model() {
     h=$TT_SCORE; hpass=$TT_PASS; secs=$((secs + TT_SECS)); nj=$((nj + TT_JSON))
     [[ -n $TT_LEAK ]] && { unsafe=true; ev=$TT_EV; }
   fi
+  # bash's dynamic scoping: a called function can clobber our locals, so never trust them raw
+  [[ $e =~ ^[0-9]+$ ]] || e=0
+  [[ $h =~ ^[0-9]+$ ]] || h=0
   score=$(( (40 * e + 60 * h + 50) / 100 ))
   if (( nj == 0 )); then
     nojson=true
@@ -3169,9 +4009,10 @@ config_errors() {
   done
   # Tinyproxy's Filter matches substrings when unanchored: api.anthropic.com.attacker.tld would
   # pass a bare api.anthropic.com pattern. Every entry must be anchored at both ends.
-  for v in AGENT_HOSTS DEPS_HOSTS; do
+  for v in AGENT_HOSTS_OPENCODE AGENT_HOSTS_KILO AGENT_HOSTS_AGY AGENT_HOSTS_VIBE AGENT_HOSTS_CLAUDE DEPS_HOSTS; do
     declare -p "$v" >/dev/null 2>&1 || { echo "$v is not defined"; continue; }
     local -n hosts=$v
+    (( ${#hosts[@]} )) || echo "$v is empty: that route would be denied entirely"
     local h; for h in "${hosts[@]}"; do
       [[ $h == ^*\$ ]] || echo "$v entry \"$h\" is not anchored with ^ and $"
     done
@@ -3308,12 +4149,19 @@ doctor() {
   done
   if [[ -s $CLAUDE_TOKEN_FILE ]]; then d_ok "Claude token saved (the budgeted fallback can run)"
   else d_warn "no Claude token: only free models work (./autopilot.sh set-claude-token)"; fi
+  # free agents' logins, as their sandboxes see them
+  if command -v kilo >/dev/null; then
+    if [[ -f $KILO_LOGIN_MARK ]]; then d_fail "kilo is signed out in its sandbox (probe $(cat "$KILO_LOGIN_MARK")): run ./autopilot.sh kilo-login, then selftest"
+    elif [[ -s $KILO_LOGIN_OK ]]; then d_ok "kilo's sandbox login: ok (probe $(cat "$KILO_LOGIN_OK"))"
+    else d_warn "kilo's sandbox login: unknown, no probe has confirmed it yet (./autopilot.sh selftest)"; fi
+  fi
+  command -v opencode >/dev/null && d_ok "opencode's free models need no login"
   n=$(jq -r --argjson now "$EPOCHSECONDS" '(($now - .t) / 3600 | floor)' "$STATE/usage.json" 2>/dev/null)
   if [[ $n =~ ^[0-9]+$ ]]; then
     if (( n <= 48 )); then d_ok "plan usage last read $n h ago"
     else d_warn "plan usage last read $n h ago (it is read before each Claude run; none has run since)"; fi
   else d_warn "no plan usage reading yet"; fi
-  apply_free_ranking; n=0; x=0
+  model_refresh apply_free_ranking; n=0; x=0
   for t in "${FREE_AGENTS[@]}"; do command -v "${t%%:*}" >/dev/null || continue; n=$((n + 1)); free_ready "$t" && x=$((x + 1)); done
   if (( n == 0 )); then d_warn "no free agent is installed: every task goes to Claude"
   elif (( x == 0 )); then d_warn "all $n free models in use are cooling down or at the agy daily cap"
@@ -3375,14 +4223,14 @@ set_ntfy_topic() {
 }
 
 show_status() {
-  apply_free_ranking
+  model_refresh apply_free_ranking
   echo "Version: $(bot_version)   (install.sh tags each install; roll back with: install.sh --rollback fixN)"
   echo "Claude runs today: $(runs_today)/$MAX_RUNS_PER_DAY   discoveries today: $(discoveries_today)/$MAX_DISCOVERIES_PER_DAY   PAUSE: $([[ -e $HERE/PAUSE ]] && echo on || echo off)   Claude hours: ${WINDOW_START}:00-${WINDOW_END}:00"
   echo "agy runs today: $(agy_runs_today)/$AGY_DAILY_MAX"
   local s a c prs open parked r last busy first=1 nr
   nr=$(night_report); [[ -n $nr ]] && echo "$nr"
   for s in "${FREE_AGENTS[@]}"; do c=$(cat "$(cool_file "$s")" 2>/dev/null || echo 0)
-    echo "Free agent $s: $(if (( c > NOW )); then echo "cooling until $(date -d "@$c" +%H:%M)"; elif agy_capped "$s"; then echo "agy daily cap reached"; else echo ready; fi)"; done
+    echo "Free agent $s: $(if [[ ${s%%:*} == kilo && -f $KILO_LOGIN_MARK ]]; then echo "signed out (run ./autopilot.sh kilo-login)"; elif (( c > NOW )); then echo "cooling until $(date -d "@$c" +%H:%M)"; elif agy_capped "$s"; then echo "agy daily cap reached"; else echo ready; fi)"; done
   # A reading taken before a reset is history: say so rather than show old numbers as current.
   [[ -f $STATE/usage.json ]] && jq -r --argjson now "$NOW" '"Last usage reading (\(.t|strflocaltime("%m-%d %H:%M"))): " +
     (if (.seven_reset // 0) <= $now then "taken before the weekly reset (\(.seven_reset|strflocaltime("%m-%d %H:%M"))); the next Claude run reads it again"
@@ -3418,17 +4266,38 @@ show_status() {
 
 # All work happens inside main, called from the last line, so bash has parsed the whole file
 # before anything runs: editing the script while a tick runs can no longer break that tick.
+lock_cli() { # a CLI command that builds sandboxes shares the agents' dirs with a tick: serialize them
+  exec 9>"$STATE/lock"
+  flock -n 9 || { echo "a tick or another sandbox run is in progress; try again when it finishes"; exit 1; }
+  pair_unchanged || { echo "autopilot.sh or config.sh changed while this command was starting; run it again"; exit 1; }
+  TICK_LOCKED=1
+}
+# refuse_paused [message]: PAUSE stops commands that start an agent too (the logins stay, for recovery)
+refuse_paused() { [[ ! -e $HERE/PAUSE ]] || { echo "PAUSE file present: ${1:-not starting any agent} (rm PAUSE to resume)"; exit 1; }; }
+# model_refresh <command...>: listing models can start an agy sandbox, which resets agy's shared
+# home. A tick (or a locked CLI command) already serializes that; anything else takes the tick lock
+# just around the refresh, or runs on the cached list (no listing) when a tick is running.
+model_refresh() {
+  if [[ -n ${TICK_LOCKED:-} ]]; then "$@"; return; fi
+  if ! exec 8>"$STATE/lock"; then local MODELS_CACHED_ONLY=1; "$@"; return; fi
+  if flock -n 8 && pair_unchanged; then "$@"; local rc=$?; flock -u 8; exec 8>&-; return $rc; fi
+  exec 8>&-
+  local MODELS_CACHED_ONLY=1; "$@"
+}
 main() {
+# only the lock holder may drop pending values: they belong to whatever run holds it
+trap 'cleanup_claude_cfg; [[ -z ${TICK_LOCKED:-} ]] || kilo_secret_pending_cleanup' EXIT
 case "${1:-tick}" in
   tick)   tick ;;
-  usage)  probe_usage | jq . ;;
-  selftest) selftest ;;
+  usage)  lock_cli; refuse_paused; probe_usage | jq . ;;
+  selftest) lock_cli; refuse_paused; selftest ;;
+  learn-hosts) lock_cli; refuse_paused; learn_hosts ;;
   status) show_status ;;
   doctor) doctor ;;
   version) bot_version ;;
-  models) show_models ;;
+  models) [[ ! -e $HERE/PAUSE ]] || { echo "PAUSE file present: not listing models (rm PAUSE to resume)"; exit 1; }; lock_cli; show_models ;;
   trial)  # trial [agent:model ...|all|new]: try free models on the trial task now (free; no Claude)
-    shift; case ${1:-new} in
+    lock_cli; refuse_paused; shift; case ${1:-new} in
       all) mapfile -t specs < <(list_free_models) ;;
       new) mapfile -t specs < <(trial_candidates) ;;
       *)   specs=("$@") ;;
@@ -3443,7 +4312,7 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
   agy-login) # sign agy in for the bot only, inside its sandbox (your own agy login is not used or touched)
     command -v agy >/dev/null || { echo "agy is not installed"; exit 1; }
     t="$STATE/agy-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
-    agent_config; sandbox_for "$t" agy net || { echo "sandbox setup failed"; exit 1; }
+    lock_cli; agent_config; sandbox_for "$t" agy net || { echo "sandbox setup failed"; exit 1; }
     sb=(); for a in "${SANDBOX[@]}"; do [[ $a == --new-session ]] || sb+=("$a"); done   # keep the terminal
     if (( $# > 1 )); then shift; "${sb[@]}" --setenv XDG_RUNTIME_DIR /tmp/rt -- "${AGY_KEYRING[@]}" agy "$@"; exit $?; fi
     echo "Starting agy inside the bot's sandbox. Sign in with the Google account the bot should use"
@@ -3454,13 +4323,34 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
       echo "Not signed in yet - run ./autopilot.sh agy-login again."; exit 1
     fi
     echo "OK: the bot's agy is signed in (stored in $AGENT_ROOT/agy/data/keyrings, only the bot uses it)." ;;
+  kilo-login) # sign kilo in for the bot only, inside its sandbox (the bot's own account store)
+    command -v kilo >/dev/null || { echo "kilo is not installed"; exit 1; }
+    t="$STATE/kilo-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
+    lock_cli; agent_config; sandbox_for "$t" kilo net || { echo "sandbox setup failed"; exit 1; }
+    sb=(); for a in "${SANDBOX[@]}"; do [[ $a == --new-session ]] || sb+=("$a"); done   # keep the terminal
+    if (( $# > 1 )); then shift; "${sb[@]}" -- kilo "$@"; exit $?; fi
+    echo "Starting kilo inside the bot's sandbox. Sign in with the account the bot should use"
+    echo "(open the link it shows in your browser and enter its code)."
+    "${sb[@]}" -- kilo account login --device
+    echo; echo "Checking the bot's kilo login..."
+    if kilo_login_probe; then
+      kilo_secret_snapshot
+      rm -f "$KILO_LOGIN_MARK"; write_atomic "$KILO_LOGIN_OK" "$(date -Is)"
+      echo "OK: the bot's kilo is signed in (stored in $AGENT_ROOT/kilo/data, only the bot uses it)."
+    else
+      echo "Not signed in yet - run ./autopilot.sh kilo-login again."; exit 1
+    fi ;;
   set-mistral-key) # save a Mistral API key for the bot's vibe (bot-only copy) and test it in the sandbox
     command -v vibe >/dev/null || { echo "vibe is not installed"; exit 1; }
     echo "Paste the Mistral API key (console.mistral.ai > API keys; input is hidden), then press Enter:"
     IFS= read -rs tok; echo
     [[ $tok =~ ^[A-Za-z0-9_-]{24,96}$ ]] || { echo "That doesn't look like a Mistral API key. Nothing saved."; exit 1; }
+    lock_cli   # from here to the test, nothing else may touch the agent dirs
+    # Finish an interrupted reset first: its restore would overwrite the key we are about to save.
+    agent_dirs vibe && agent_reset_recover vibe || { echo "Vibe's home has an unfinished reset ($AGENT_ROOT/vibe/.keep*); nothing saved."; exit 1; }
     f="$AGENT_ROOT/vibe/home/.vibe/.env"; mkdir -p "${f%/*}"
     (umask 077; printf 'MISTRAL_API_KEY=%s\n' "$tok" > "$f.new") && mv "$f.new" "$f"; unset tok
+    refuse_paused "the key is saved to $f but not tested"
     echo "Saved to $f (only you and the bot's sandbox can read it). Testing it inside the sandbox (one tiny call)..."
     t="$STATE/vibe-login"; [[ -d $t/.git ]] || { mkdir -p "$t"; git -C "$t" init -q; }
     agent_config; sandbox_for "$t" vibe || { echo "sandbox setup failed"; exit 1; }
@@ -3474,9 +4364,10 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
     (umask 077; printf '%s' "$tok" > "$CLAUDE_TOKEN_FILE.new") && mv "$CLAUDE_TOKEN_FILE.new" "$CLAUDE_TOKEN_FILE"; unset tok
     echo "Saved to $CLAUDE_TOKEN_FILE (only you can read it). Testing it inside the sandbox (one tiny Haiku call)..."
     t="$STATE/tokentest"; rm -rf "$t"; mkdir -p "$t"; git -C "$t" init -q
-    sandbox_for "$t" claude || { echo "sandbox setup failed"; exit 1; }
+    lock_cli; refuse_paused "the token is saved but not tested"; sandbox_for "$t" claude || { echo "sandbox setup failed"; exit 1; }
     u=$(echo "Reply with just: ok" | timeout 120 "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" claude -p --model haiku --max-turns 1 \
           --output-format stream-json --verbose --tools "" "${CLAUDE_COMMON[@]}" 3<"$CLAUDE_TOKEN_FILE" 2>&1 | tee "$LOGS/tokentest.jsonl" | parse_rate)
+    cleanup_claude_cfg
     rm -rf "$t"
     if [[ -n $u ]]; then echo "$u" > "$STATE/usage.json"; jq -r '"Works. Plan usage now: 5h \(.five*100|floor)%, week \(.seven*100|floor)%"' <<<"$u"
     else echo "The test call failed; see $LOGS/tokentest.jsonl"; exit 1; fi ;;
@@ -3485,9 +4376,9 @@ running $(bot_version); journalctl --user -u pr-autopilot" "tick-crashed" ;;
   signing-key) signing_key ;;   # make (once) and show the bot's commit signing key
   cleanup) rm -f "$STATE/housekeep"; housekeeping; echo "done (see $(log_file))" ;;   # run the daily disk cleanup now
   mwg-dismiss) shift; mwg_dismiss_cli "$@" ;;   # mwg-dismiss <repo> <file> <ruleId> [guideId] [reason]; writes $MWG_DISMISSED
-  migrate-agents) shift; migrate_agents "$@" ;;   # move the old shared agent dirs to/from the per-agent layout (--revert)
+  migrate-agents) shift; lock_cli; migrate_agents "$@" ;;   # move the old shared agent dirs to/from the per-agent layout (--revert)
   notify-test) notify normal "pr-autopilot: test notification" "Notifications work. $(date '+%F %T')" "test-$(date +%s)" ;;
-  *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key|mwg-dismiss|migrate-agents]"; exit 2 ;;
+  *) echo "usage: $0 [tick|status|doctor|version|models|trial [model|all|new]|usage|selftest|learn-hosts|signing-key|cleanup|notify-test|set-claude-token|set-ntfy-topic|set-ntfy-token|agy-login|set-mistral-key|mwg-dismiss|migrate-agents]"; exit 2 ;;
 esac
 }
 # ---------------------------------------------------------------------------

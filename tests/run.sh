@@ -17,6 +17,7 @@ bash -n "$SRC" || { echo "FAIL: syntax error in $SRC"; exit 1; }
 [[ $(tail -1 "$SRC") == 'main "$@"; exit $?' ]] || { echo "FAIL: $SRC does not end in the main call"; exit 1; }
 mkdir -p "$W"; [[ -d $W/state ]] && find "$W/state" -mindepth 1 -delete
 [[ -d $W/logs ]] && find "$W/logs" -mindepth 1 -delete   # the digest test leaves a day log that broke a second run that day
+rm -rf "$W/templates"; cp -a "$T/../templates" "$W/templates"   # the Claude config seed, as the real tree has it
 sed '$d' "$SRC" > "$W/lib.sh"; cp "$T/../config.sh" "$W/config.sh"
 # shellcheck source=/dev/null
 source "$W/lib.sh"
@@ -126,8 +127,10 @@ eq  "git never falls back to the bot's own repo" "$W" "${GIT_CEILING_DIRECTORIES
 eq  "dur_secs 30m"                     1800 "$(dur_secs 30m)"
 eq  "dur_secs 2h"                      7200 "$(dur_secs 2h)"
 eq  "cool_file name"                   "$STATE/agentcool/kilo_kilo_kilo-auto_free" "$(cool_file kilo:kilo/kilo-auto/free)"
-eq  "multi-fix window, defaults"       900 "$(FIX_MORE_WITHIN=15 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
-eq  "multi-fix window, 45m runs"       300 "$(FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, defaults (no kilo)" 900 "$(FREE_AGENTS=(opencode:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, 45m runs (no kilo)" 300 "$(FREE_AGENTS=(opencode:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, kilo probes and verification waits reserved" 0 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
+eq  "multi-fix window, custom kilo verification timeout reserved" 100 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m KILO_VERIFY_TIMEOUT=20 fix_more_window)"
 ok  "multi-fix window, 55m runs: none" test "$(FIX_MORE_WITHIN=15 FREE_TIMEOUT=55m FREE_NUDGE_TIMEOUT=5m fix_more_window)" -lt 0
 eq  "multi-fix window, off"            0 "$(FIX_MORE_WITHIN=0 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
 
@@ -390,6 +393,13 @@ mkpr() { jq -n --arg shape "${SHAPE:-plain}" --argjson sig "${SIG:-false}" --arg
                      (if $crc != "" then {author:{login:$crc},createdAt:"2026-12-19T10:41:00Z",updatedAt:"2026-12-19T10:41:00Z",body:"Walkthrough between b0b0 and h1h1.\n\nNo actionable comments were generated in the recent review."} else empty end) ]},
    timelineItems:{nodes:[]}}]}}}' > "$W/mk.json"; }
 pf() { PRS_RAW=$W/mk.json load_prs 2>/dev/null | jq -r ".[0].$1"; }
+# an ordinary thread carries its later trusted replies, and the watermark moves with them
+jq '.data.search.nodes |= (map(select(.number)) | .[:1]) | .data.search.nodes[0].reviewThreads.nodes = [{id:"t", isResolved:false, isOutdated:false, path:"f", line:1,
+  comments:{nodes:[{author:{login:"coderabbitai"},createdAt:"2026-01-01T00:00:00Z",body:"finding"},
+    {author:{login:"coderabbitai"},createdAt:"2026-01-02T00:00:00Z",body:"correction"},
+    {author:{login:"stranger"},createdAt:"2026-01-03T00:00:00Z",body:"ignore me"}]}}]' "$P" > "$W/later.json"
+eq "prs: a fix round sees a thread's later trusted replies" "[coderabbitai]: correction|2026-01-02T00:00:00Z|null" \
+   "$(PRS_RAW=$W/later.json load_prs 2>/dev/null | jq -r '.[0].threads[0] | "\(.followups)|\(.last_at)|\(.reply)"')"
 SHAPE=plain CRC=coderabbitai-x mkpr;  eq "reviewer id: coderabbitai-x is not a clean CodeRabbit verdict" false "$(pf cr_clean)"
 SHAPE=plain CRC=coderabbitai mkpr;    eq "reviewer id: the real coderabbitai is"                         true  "$(pf cr_clean)"
 SHAPE=plain CRC=xcoderabbitai mkpr;   eq "reviewer id: a suffix match is no better"                      false "$(pf cr_clean)"
@@ -464,17 +474,17 @@ dv() ( # -> "rc discoveries scanned?"
 )
 eq  "discovery, repo unreadable: slot and scan back"   "1 2 no" "$(dv)"
 # a failed free attempt gives the day's slot back too (it opened nothing); Claude's keeps it
-df() ( # <engine> <agent output> -> "discoveries scanned? freefail"
+disc_free_fail() ( # <engine> <agent output> -> "discoveries scanned? freefail"
   DRY_RUN=0; NOW=$EPOCHSECONDS; ENGINE=$1; echo 2 > "$STATE/discoveries-$TODAY"; mkdir -p "$STATE/scanned" "$STATE/freefail"; rm -f "$STATE/scanned/r" "$STATE/freefail/discover-r"
   gh() { [[ "$1 $2" == "repo view" ]] && echo '{"defaultBranchRef":{"name":"main"},"hasDiscussionsEnabled":false}'; return 0; }
   prep_worktree() { WT_DIR=$W; }; prep_deps() { :; }; ensure_labels() { :; }; log() { :; }
   AGENT_OUT=$2; run_agent() { cat >/dev/null; printf '%s' "$AGENT_OUT"; }
   discover r >/dev/null 2>&1; echo "$(discoveries_today) $([[ -e $STATE/scanned/r ]] && echo yes || echo no) $(cat "$STATE/freefail/discover-r" 2>/dev/null)"
 )
-eq  "discovery, free attempt failed: slot back, counted" "2 no 1" "$(df kilo:m1 "")"
-eq  "discovery, free result unusable: slot back"         "2 no 1" "$(df kilo:m1 '{"action":"pr","reason":"r"}')"
-eq  "discovery, Claude attempt failed: slot used"        "3 no " "$(df claude "")"
-eq  "discovery, nothing to do: slot used, repo scanned"  "3 yes " "$(df kilo:m1 '{"action":"none","reason":"r"}')"
+eq  "discovery, free attempt failed: slot back, counted" "2 no 1" "$(disc_free_fail kilo:m1 "")"
+eq  "discovery, free result unusable: slot back"         "2 no 1" "$(disc_free_fail kilo:m1 '{"action":"pr","reason":"r"}')"
+eq  "discovery, Claude attempt failed: slot used"        "3 no " "$(disc_free_fail claude "")"
+eq  "discovery, nothing to do: slot used, repo scanned"  "3 yes " "$(disc_free_fail kilo:m1 '{"action":"none","reason":"r"}')"
 rm -f "$STATE/freefail/discover-r" "$STATE/scanned/r"
 # pick_repo: a repo name with a dot is not a regex (a.b must not count as busy because axb is)
 pr_dot() ( NOW=$EPOCHSECONDS; printf 'a.b\nzz\n' > "$STATE/repos.txt"; rm -rf "$STATE/scanned"; mkdir -p "$STATE/scanned"
@@ -753,7 +763,8 @@ if declare -F sandbox_for >/dev/null; then
                repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
                HOME=$repo/home; mkdir -p "$HOME/.local/share/opencode" "$HOME/.local/share/kilo"
                printf x > "$HOME/.local/share/opencode/auth.json"; printf x > "$HOME/.local/share/kilo/auth.json"
-               egress_up() { return "$up"; }; egress_deps_up() { return "$up"; }   # the real ones start host daemons; the sandbox argv is what's tested
+               egress_start() { local dir=$1; [[ $up == 0 ]] || return 1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }   # the real one starts host daemons
+               egress_deps_up() { return "$up"; }
                if ! sandbox_for "$repo" "$ag" "$mode"; then echo "sandbox_for failed"; rm -rf "$repo"; return 0; fi
                envval() { printf '%s\n' "${SANDBOX[@]}" | awk -v k="$1" '$0=="--setenv"{getline kk; if(kk==k){getline; print; exit}}'; }
                case $4 in
@@ -763,14 +774,19 @@ if declare -F sandbox_for >/dev/null; then
                  agentcfg) printf '%s\n' "${SANDBOX[@]}" | grep -cFx -- "${AGENT_CFG:-/nonexistent-agent-cfg}" ;;   # exact args: a bind of it, not the excludes file under it
                  authjson) printf '%s\n' "${SANDBOX[@]}" | grep -c 'auth\.json' ;;
                  authowner) printf '%s\n' "${SANDBOX[@]}" | grep -oE 'local/share/[a-z]+/auth\.json' | cut -d/ -f3 | sort -u ;;
+                 kiloenv) envval KILO_ACCOUNT_BACKEND ;;
                  dirs) printf '%s\n' "${SANDBOX[@]}" | grep -xE -- "$AGENT_ROOT/$ag/(home|data|cache)" | sort -u | wc -l ;;
                  others) printf '%s\n' "${SANDBOX[@]}" | grep -E -- "^$AGENT_ROOT/" | grep -vE -- "^$AGENT_ROOT/$ag/" | wc -l ;;
                  legacy) printf '%s\n' "${SANDBOX[@]}" | grep -cE -- "^$STATE/(agent-home|agent-data|agent-cache)" ;;
-                 claudeconfig) printf '%s\n' "${SANDBOX[@]}" | grep -cxF -- "$STATE/claude-config" ;;
+                 oldcfg) printf '%s\n' "${SANDBOX[@]}" | grep -cxF -- "$STATE/claude-config" ;;
+                 sock) local x out=(); for x in "${SANDBOX[@]}"; do [[ $x == */proxy.sock ]] && out+=("$x"); done
+                       printf '%s\n' "${out[@]}" | sed "s#^$STATE/##" | sort -u ;;
+                 cfgenv) envval CLAUDE_CONFIG_DIR ;;
+                 cfgbind) printf '%s\n' "${SANDBOX[@]}" | awk -v want="$CLAUDE_CFG_DIR" '$0=="--bind"{getline; getline; if($0==want) f=1} END{print (f?"yes":"no")}' ;;
                  homeenv|dataenv|cacheenv)
                    case ${4%env} in home) k=HOME ;; data) k=XDG_DATA_HOME ;; cache) k=XDG_CACHE_HOME ;; esac
                    v=$(envval "$k"); p=$AGENT_ROOT/$ag/${4%env}; [[ $v == "$p" ]] && echo ok || echo "$v" ;;
-               esac; rm -rf "$repo" )
+               esac; cleanup_claude_cfg; rm -rf "$repo" )
   eq "egress: an agent sandbox has no network (no --share-net)" "0" "$(sb_check 0 opencode "" share)"
   eq "egress: an agent sandbox sets the proxy"                  "1" "$(sb_check 0 opencode "" proxy)"
   eq "egress: an agent command starts the bridge first"         "1" "$(sb_check 0 opencode "" shim)"
@@ -793,15 +809,143 @@ if declare -F sandbox_for >/dev/null; then
     eq "agents: $a XDG_CACHE_HOME is its own cache"            "ok" "$(sb_check 0 "$a" "" cacheenv)"
   done
   eq "agents: opencode gets only its own auth.json" "opencode" "$(sb_check 0 opencode "" authowner)"
-  eq "agents: kilo gets only its own auth.json"     "kilo"     "$(sb_check 0 kilo "" authowner)"
+  eq "agents: kilo mounts no personal auth.json"    "0"        "$(sb_check 0 kilo "" authjson)"
+  eq "agents: kilo runs with its own file-based account store" "file" "$(sb_check 0 kilo "" kiloenv)"
   for a in agy vibe claude; do eq "agents: $a gets no auth.json" "0" "$(sb_check 0 "$a" "" authjson)"; done
-  eq "agents: claude gets the bot's claude-config" "3" "$(sb_check 0 claude "" claudeconfig)"
-  eq "agents: opencode gets no claude-config"      "0" "$(sb_check 0 opencode "" claudeconfig)"
+  eq "agents: claude's config dir is a per-run copy" "$CLAUDE_CFG_DIR" "$(sb_check 0 claude "" cfgenv)"
+  eq "agents: claude's config is bound into the sandbox" "yes" "$(sb_check 0 claude "" cfgbind)"
+  eq "agents: the old shared claude-config is never bound" "0" "$(sb_check 0 claude "" oldcfg)"
+  eq "agents: opencode gets no claude-config"      "no" "$(sb_check 0 opencode "" cfgbind)"
+  # itemE: a different repo starts with a clean home and cache; logins and managed config stay
+  repo_switch() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    a=$st/a; b=$st/b; mkdir -p "$a" "$b"; git -C "$a" init -q; git -C "$b" init -q
+    sandbox_for "$a" vibe >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+    mkdir -p "$AHOME/.vibe" "$AGENT_ROOT/vibe/data/keyrings"
+    echo KEY > "$AHOME/.vibe/.env"; echo POLICY > "$AHOME/.vibe/config.toml"
+    echo A > "$AHOME/note"; echo A > "$ACACHE/note"; echo LOGIN > "$AGENT_ROOT/vibe/data/keyrings/login"
+    sandbox_for "$a" vibe >/dev/null
+    same=$(cat "$AHOME/note" "$ACACHE/note" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+    sandbox_for "$b" vibe >/dev/null
+    printf 'same=%s other=%s env=%s cfg=%s login=%s\n' "$same" \
+      "$([[ -e $AHOME/note || -e $ACACHE/note ]] && echo kept || echo gone)" \
+      "$(cat "$AHOME/.vibe/.env" 2>/dev/null)" "$(cat "$AHOME/.vibe/config.toml" 2>/dev/null)" \
+      "$(cat "$AGENT_ROOT/vibe/data/keyrings/login" 2>/dev/null)"
+    rm -rf "$st" )
+  eq "agents: a repo switch wipes home/cache but keeps vibe's key, config and agy's login" \
+     "same=A A other=gone env=KEY cfg=POLICY login=LOGIN" "$(repo_switch)"
+  # kilo's login is in data (never wiped), and a token refreshed during a run is the real file
+  repo_switch_kilo() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    a=$st/a; b=$st/b; mkdir -p "$a" "$b"; git -C "$a" init -q; git -C "$b" init -q
+    sandbox_for "$a" kilo >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+    mkdir -p "$AGENT_ROOT/kilo/data/kilo" "$AGENT_ROOT/kilo/data/kilo-uts"
+    echo TOKEN1 > "$AGENT_ROOT/kilo/data/kilo/auth.json"; echo KEYRING > "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite"
+    sandbox_for "$b" kilo >/dev/null
+    echo TOKEN2 > "$AGENT_ROOT/kilo/data/kilo/auth.json"   # a refresh during a run writes the real file
+    sandbox_for "$a" kilo >/dev/null
+    printf '%s %s\n' "$(cat "$AGENT_ROOT/kilo/data/kilo/auth.json")" "$(cat "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite")"
+    rm -rf "$st" )
+  eq "agents: kilo's login survives the wipe and a refresh persists" "TOKEN2 KEYRING" "$(repo_switch_kilo)"
+  # an interrupted reset: complete the restore if the wipe had finished, else keep the backup and redo
+  keep_recover() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+    echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo wiped > "$AGENT_ROOT/vibe/.keep/.phase"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q; echo "$(realpath -e "$repo")" > "$AGENT_ROOT/vibe/.last-repo"
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $(cat "$AHOME/.vibe/.env" 2>/dev/null) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
+    rm -rf "$st" )
+  eq "agents: an interrupted restore is completed on the next run" "0 KEY nokeep" "$(keep_recover)"
+  keep_partial() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+    echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo wiped > "$AGENT_ROOT/vibe/.keep/.phase"
+    agent_dirs vibe
+    cp() { printf 'TRUNC' > "${@: -1}"; return 1; }
+    r=0; agent_reset_recover vibe || r=$?
+    first="$r $(cat "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null || echo absent) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo gone) $(compgen -G "$AGENT_ROOT/vibe/home/.vibe/.env.restore.*" | wc -l)"
+    unset -f cp
+    r=0; agent_reset_recover vibe || r=$?
+    printf '%s|%s %s %s' "$first" "$r" "$(cat "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null)" "$([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo gone)"
+    rm -rf "$st" )
+  eq "agents: a failed restore leaves no partial live file and can be retried" \
+     "1 absent keep 0|0 KEY gone" "$(keep_partial)"
+  keep_legacy() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+    echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q; echo "$(realpath -e "$repo")" > "$AGENT_ROOT/vibe/.last-repo"
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $(cat "$AHOME/.vibe/.env" 2>/dev/null) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
+    rm -rf "$st" )
+  eq "agents: an old backup without a phase marker is still recovered" "0 KEY nokeep" "$(keep_legacy)"
+  keep_stale() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home/x" "$AGENT_ROOT/vibe/cache"
+    echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $(compgen -G "$AGENT_ROOT/vibe/.keep.stale-*" | wc -l) $(cat "$AHOME/.vibe/.env" 2>/dev/null) $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
+    rm -rf "$st" )
+  eq "agents: an interrupted wipe keeps its backup and its login, and starts over" "0 1 KEY nokeep" "$(keep_stale)"
+  keep_merge_link() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home/.vibe" "$AGENT_ROOT/vibe/cache"
+    echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo HOSTSECRET > "$st/host-secret"
+    ln -s "$st/host-secret" "$AGENT_ROOT/vibe/home/.vibe/.env"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $(cat "$st/host-secret") $([[ -e $AGENT_ROOT/vibe/.keep ]] && echo keep || echo nokeep)"
+    rm -rf "$st" )
+  eq "agents: the reset merge never writes through a symlinked destination" "0 HOSTSECRET nokeep" "$(keep_merge_link)"
+  # a kept path that is a symlink (a repo test can plant one) is never copied out of the sandbox
+  keep_symlink() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home
+    mkdir -p "$HOME" "$AGENT_ROOT/vibe/home/.vibe" "$AGENT_ROOT/vibe/cache"
+    echo HOSTSECRET > "$st/host-secret"; ln -s "$st/host-secret" "$AGENT_ROOT/vibe/home/.vibe/.env"
+    repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
+    agent_dirs vibe; r=0; agent_reset_for_repo vibe "$repo" || r=$?
+    echo "$r $(grep -c HOSTSECRET "$AGENT_ROOT/vibe/home/.vibe/.env" 2>/dev/null || echo 0)"
+    rm -rf "$st" )
+  eq "agents: a symlinked keep file is not followed out of the sandbox" "0 0" "$(keep_symlink)"
+  # the sign-up 429 is a login reply, not a provider rate limit
+  signed_out() ( f=$(mktemp --suffix=.jsonl)
+    printf '%s\n' '{"type":"error","error":{"name":"APIError","data":{"message":"Sign up for free to continue and explore 500 other models.","statusCode":429}}}' > "$f"
+    so=$(free_signed_out "$f" && echo yes || echo no); lim=$(free_limited "$f")
+    echo "$so/${lim:-none}"; rm -f "$f" )
+  eq "kilo: the sign-up 429 is classified signed-out, not provider-limited" "yes/none" "$(signed_out)"
+  # the same words in tool output or the agent's text are not a login reply
+  signed_out_tool() ( f=$(mktemp --suffix=.jsonl)
+    printf '%s\n' '{"type":"tool_use","part":{"tool":"bash","state":{"output":"test says: not signed in"}}}' \
+                  '{"type":"text","text":"the app printed not signed in"}' > "$f"
+    free_signed_out "$f" && echo yes || echo no; rm -f "$f" )
+  eq "kilo: 'not signed in' in tool output or text is not a login signal" "no" "$(signed_out_tool)"
+  if command -v kilo >/dev/null; then
+    benched() ( st=$(mktemp -d); STATE=$st; NOW=$(date +%s); KILO_LOGIN_MARK=$st/mark; mkdir -p "$st/agentcool"; : > "$KILO_LOGIN_MARK"
+      eval "$(sed -n '/^free_ready() {/,/^}/p' "$SRC")"   # an earlier section stubs it
+      a=$(free_ready kilo:kilo/kilo-auto/free && echo ready || echo benched)
+      rm -f "$KILO_LOGIN_MARK"
+      b=$(free_ready kilo:kilo/kilo-auto/free && echo ready || echo benched)
+      echo "$a $b"; rm -rf "$st" )
+    eq "kilo: a signed-out marker benches the lane until a probe passes" "benched ready" "$(benched)"
+  fi
   has "agents: an empty agent name fails closed"   "sandbox_for failed" "$(sb_check 0 "" "" share)"
   has "agents: an unknown agent name fails closed" "sandbox_for failed" "$(sb_check 0 bogus "" share)"
-  has "egress: the allowlist names the model API" 'api\.anthropic\.com' "$(printf '%s\n' "${AGENT_HOSTS[@]}")"
+  has "egress: claude's allowlist names its model API" 'api\.anthropic\.com' "$(printf '%s\n' "${AGENT_HOSTS_CLAUDE[@]}")"
   eq  "deps: the registry allowlist has no model API"           "0" "$(printf '%s\n' "${DEPS_HOSTS[@]}" | grep -c anthropic)"
   has "deps: the registry allowlist names PyPI and npm" 'pypi\.org' "$(printf '%s\n' "${DEPS_HOSTS[@]}")"
+  # itemA: one proxy, filter file and unix socket per agent, each with only its own hosts
+  filter_for() ( st=$(mktemp -d); local -a h; mapfile -t h < <(agent_hosts "$1"); egress_filter "$st/f" "${h[@]}"; cat "$st/f/allow.new"; rm -rf "$st" )
+  eq "egress: opencode's filter is exactly its list" "$(printf '%s\n' "${AGENT_HOSTS_OPENCODE[@]}")" "$(filter_for opencode)"
+  eq "egress: kilo's filter is exactly its list"     "$(printf '%s\n' "${AGENT_HOSTS_KILO[@]}")"     "$(filter_for kilo)"
+  eq "egress: claude's filter is exactly its list"   "$(printf '%s\n' "${AGENT_HOSTS_CLAUDE[@]}")"   "$(filter_for claude)"
+  eq "egress: an empty allowlist writes an empty filter (deny all)" "0" "$(st=$(mktemp -d); egress_filter "$st/f"; wc -c < "$st/f/allow.new"; rm -rf "$st")"
+  host_ok() ( local pat; pat=$(agent_hosts "$2" | paste -sd'|'); [[ -n $pat ]] && printf '%s\n' "$1" | grep -qE -- "$pat" )
+  eq "egress: kilo's filter refuses opencode's API" "no" "$(host_ok models.opencode.ai kilo && echo yes || echo no)"
+  eq "egress: a raw IP is refused"                  "no" "$(host_ok 1.2.3.4 opencode && echo yes || echo no)"
+  eq "egress: GitHub is refused"                    "no" "$(host_ok github.com opencode && echo yes || echo no)"
+  eq "egress: api.github.com is refused"            "no" "$(host_ok api.github.com claude && echo yes || echo no)"
+  eq "egress: a registry is refused"                "no" "$(host_ok registry.npmjs.org opencode && echo yes || echo no)"
+  eq "egress: no agent is allowed GitHub" "0" "$(printf '%s\n' "${AGENT_HOSTS_OPENCODE[@]}" "${AGENT_HOSTS_KILO[@]}" "${AGENT_HOSTS_AGY[@]}" "${AGENT_HOSTS_VIBE[@]}" "${AGENT_HOSTS_CLAUDE[@]}" | grep -c github)"
+  eq "egress: claude's sandbox mounts only claude's socket"       "egress/claude/proxy.sock"   "$(sb_check 0 claude "" sock)"
+  eq "egress: opencode's sandbox mounts only opencode's socket"   "egress/opencode/proxy.sock" "$(sb_check 0 opencode "" sock)"
+  eq "egress: a dependency install mounts only the deps socket"   "egress-deps/proxy.sock"     "$(sb_check 0 none deps sock)"
+  eq "egress: grading gets a deny-all proxy, not an agent's"      "egress/none/proxy.sock"     "$(sb_check 0 none "" sock)"
   # usage probe: without the bot's token it prints nothing and starts no claude
   eq "usage: no bot token, no probe" "" "$(probe_usage_notoken() ( STATE=$(mktemp -d); LOG=$STATE/log; CLAUDE_TOKEN_FILE=$STATE/none; probe_usage 2>/dev/null; rm -rf "$STATE" ); probe_usage_notoken)"
 else FAILS+=("fix63: sandbox_for missing"); fi
@@ -811,6 +955,7 @@ else FAILS+=("fix63: sandbox_for missing"); fi
 if declare -F sandbox_for >/dev/null; then
   # env_masks <agent> <list|count>: the masked paths, or how many
   env_masks() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
+                trap 'cleanup_claude_cfg; rm -rf "$repo"' EXIT
                 git -C "$repo" config user.email t@t; git -C "$repo" config user.name t
                 for f in .env .env.local .npmrc .netrc server.pem credentials.json secrets.yml terraform.tfvars \
                          sub/dir/secrets.yaml sub/dir/terraform.tfvars.json; do
@@ -820,7 +965,7 @@ if declare -F sandbox_for >/dev/null; then
                 echo T=1 > "$repo/tracked.env"; echo K > "$repo/tracked.pem"
                 git -C "$repo" add tracked.env tracked.pem; git -C "$repo" commit -qm init
                 mkdir -p "$repo/node_modules/pkg"; echo x > "$repo/node_modules/pkg/.env"
-                egress_up() { return 0; }
+                egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
                 sandbox_for "$repo" "$1" || { rm -rf "$repo"; return 0; }
                 if [[ $2 == count ]]; then printf '%s\n' "${SANDBOX[@]}" | grep -c -- '^/dev/null$'
                 else printf '%s\n' "${SANDBOX[@]}" | awk 'p{print; p=0} /^\/dev\/null$/{p=1}' | sed "s#^$repo/##"; fi
@@ -839,7 +984,7 @@ if declare -F sandbox_for >/dev/null; then
   eq "env: Claude's sandbox adds no masks"     "0" "$(env_masks claude count)"
   # bwrap mount points: only existing files are masked, and cleanup leaves nothing behind
   env_placeholders() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents
-                mkdir -p "$STATE"; printf SECRET > "$repo/.npmrc"; egress_up() { return 0; }
+                mkdir -p "$STATE"; printf SECRET > "$repo/.npmrc"; egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
                 sandbox_for "$repo" opencode >/dev/null || exit
                 n=${#SANDBOX_PLACEHOLDERS[@]}; cleanup_sandbox_placeholders
                 echo "$n $([[ -e $repo/.npmrc ]] && stat -c %s "$repo/.npmrc" || echo gone)"
@@ -853,11 +998,211 @@ if declare -F sandbox_for >/dev/null; then
   eq "env: a 0-byte placeholder is not committed" "real.txt" "$(commit_placeholder)"
   # accepted limit: the mask list is built before the run, so a file the agent creates is visible to it
   late_mask() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents
-                mkdir -p "$STATE"; egress_up() { return 0; }
+                mkdir -p "$STATE"; egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
                 sandbox_for "$repo" opencode >/dev/null || exit
                 : > "$repo/late.pem"; printf '%s\n' "${SANDBOX[@]}" | grep -c 'late\.pem'; rm -rf "$repo" )
   eq "env: a file created during a run is not masked (accepted limit)" "0" "$(late_mask)"
 else FAILS+=("fix65: sandbox_for missing"); fi
+# ---- itemB: Claude's config is a throwaway per-run copy of a read-only template -----------------
+if declare -F sandbox_for >/dev/null; then
+  # two runs in a row: the second starts clean, the first copy is gone, the template is untouched
+  cfg_runs() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
+    HOME=$repo/home; mkdir -p "$HOME"; CLAUDE_CFG_TMPFS=$repo/shm; mkdir -p "$CLAUDE_CFG_TMPFS"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    CLAUDE_CFG_TEMPLATE=$repo/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+    sandbox_for "$repo" claude >/dev/null || { echo failed; rm -rf "$repo"; return 0; }
+    first=$CLAUDE_CFG
+    echo poison > "$first/poisoned"; mkdir -p "$first/projects/x"; echo transcript > "$first/projects/x/t.jsonl"
+    t1=$(sha256sum "$CLAUDE_CFG_TEMPLATE/.claude.json" | cut -d' ' -f1)
+    sandbox_for "$repo" claude >/dev/null
+    second=$CLAUDE_CFG
+    t2=$(sha256sum "$CLAUDE_CFG_TEMPLATE/.claude.json" | cut -d' ' -f1)
+    before=$(ls -A "$CLAUDE_CFG_TMPFS" | wc -l)
+    fresh=$([[ $first != $second ]] && echo fresh || echo same)
+    firstgone=$([[ -e $first ]] && echo kept || echo gone)
+    poisoned=$([[ -e $second/poisoned ]] && echo visible || echo hidden)
+    transcript=$([[ -e $second/projects/x/t.jsonl ]] && echo visible || echo hidden)
+    seeded=$([[ -e $second/.claude.json ]] && echo seeded || echo missing)
+    hashes=$([[ $t1 == $t2 ]] && echo unchanged || echo changed)
+    cleanup_claude_cfg
+    after=$(ls -A "$CLAUDE_CFG_TMPFS" | wc -l)
+    printf '%s %s %s %s %s %s %s %s\n' "$fresh" "$firstgone" "$poisoned" "$transcript" "$seeded" "$hashes" "$before" "$after"
+    rm -rf "$repo" )
+  eq "cfg: every run gets a fresh copy, the old one is wiped, the template is never written" \
+     "fresh gone hidden hidden seeded unchanged 1 0" "$(cfg_runs)"
+  # an aged template's old mtime must not make the sweep delete the copy just created
+  cfg_aged() ( st=$(mktemp -d); CLAUDE_CFG_TMPFS=$st/shm; mkdir -p "$CLAUDE_CFG_TMPFS"
+    CLAUDE_CFG_TEMPLATE=$st/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+    touch -d '2 days ago' "$CLAUDE_CFG_TEMPLATE"
+    old=$CLAUDE_CFG_TMPFS/pr-autopilot-claude-$UID.1.old; mkdir -p "$old"; touch -d '2 days ago' "$old"
+    p=$(claude_cfg_copy) || { echo failed; rm -rf "$st"; return 0; }
+    sweep_claude_cfg "$CLAUDE_CFG_TMPFS"   # a later sweep must also keep the fresh copy
+    printf '%s %s %s\n' "$([[ -f $p/.claude.json ]] && echo kept || echo gone)" \
+      "$([[ -e $old ]] && echo old || echo swept)" "$(basename "$p" | grep -c "^pr-autopilot-claude-$UID\.")"
+    rm -rf "$st" )
+  eq "cfg: an aged template keeps its fresh copy and older leftovers are swept" "kept swept 1" "$(cfg_aged)"
+  # headroom: a long run writes transcripts and logs there; a few hundred MB must fit
+  cfg_headroom() ( repo=$(mktemp -d); git -C "$repo" init -q; STATE=$repo/state; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
+    HOME=$repo/home; mkdir -p "$HOME"; egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    CLAUDE_CFG_TEMPLATE=$repo/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+    base=$(claude_cfg_base) || { echo "0 0"; rm -rf "$repo"; return 0; }
+    avail=$(command df -Pk "$base" | awk 'NR==2{print $4}')
+    if ! [[ $avail =~ ^[0-9]+$ ]] || (( avail <= 0 )); then echo "0 0"; rm -rf "$repo"; return 0; fi
+    want=$(( 256 * 1024 ))
+    (( want * 2 > avail )) && want=$(( avail / 4 ))
+    if (( want <= 0 )); then echo "0 0"; rm -rf "$repo"; return 0; fi
+    sandbox_for "$repo" claude >/dev/null || { echo "0 0"; rm -rf "$repo"; return 0; }
+    command dd if=/dev/zero of="$CLAUDE_CFG/headroom" bs=1024 count="$want" status=none || { cleanup_claude_cfg; echo "0 0"; rm -rf "$repo"; return 0; }
+    echo "$want $(( $(stat -c %s "$CLAUDE_CFG/headroom") / 1024 ))"
+    cleanup_claude_cfg; rm -rf "$repo" )
+  read -r want got <<<"$(cfg_headroom)"
+  eq "cfg: the headroom probe got a real tmpfs size" "yes" "$([[ $want =~ ^[0-9]+$ && $want -gt 0 ]] && echo yes || echo no)"
+  eq "cfg: $(( want / 1024 )) MB fit in the per-run tmpfs" "$want" "$got"
+  # the usage probe gets the same treatment and cleans its copy up itself
+  probe_cfg() ( STATE=$(mktemp -d); LOG=$STATE/log; CLAUDE_CFG_TMPFS=$STATE/shm; mkdir -p "$STATE/shm"
+    eval "$(sed -n '/^probe_usage()/,/^}/p' "$SRC")"   # the budget tests above leave a stub behind
+    CLAUDE_TOKEN_FILE=$STATE/token; echo tok > "$CLAUDE_TOKEN_FILE"
+    CLAUDE_CFG_TEMPLATE=$STATE/template; mkdir -p "$CLAUDE_CFG_TEMPLATE"; echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+    timeout() { shift; "$@"; }   # the box is a stub below, not a real sandbox
+    bwrap() { local cfg= i; local -a a=("$@")
+      for ((i=0; i<${#a[@]}; i++)); do [[ ${a[i]} == --bind && ${a[i+2]:-} == "$CLAUDE_CFG_DIR" ]] && cfg=${a[i+1]}; done
+      echo wrote > "$cfg/probe-wrote" || return 1
+      printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":1},"seven_day":{"utilization":0.2,"resetsAt":2}}}}\n'; }
+    u=$(probe_usage 2>/dev/null)
+    echo "$(jq -r .five <<<"$u") $(ls -A "$STATE/shm" | wc -l) $(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+    rm -rf "$STATE" )
+  eq "cfg: the usage probe runs on a per-run copy and removes it" "0.1 0 seed" "$(probe_cfg)"
+  # the template is the only thing that must be right for a headless start
+  has "cfg: the template keeps the headless startup flags" 'hasCompletedOnboarding' "$(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+  has "cfg: the template keeps the permissions flag"       'bypassPermissionsModeAccepted' "$(cat "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+  eq  "cfg: the template has no legacy global trust flag" "0" "$(grep -c 'hasTrustDialogAccepted' "$CLAUDE_CFG_TEMPLATE/.claude.json")"
+  eq  "cfg: the copied config grants no per-project trust" "yes" \
+      "$(jq -e '((.projects // {}) | [to_entries[] | select(.value.hasTrustDialogAccepted == true)] | length) == 0' "$W/templates/claude-config/.claude.json" >/dev/null 2>&1 && echo yes || echo no)"
+  has "README: untrusted checkout ignores repo allow rules" 'permissions.allow' "$(cat "$T/../README.md")"
+  has "README: project hooks stay sandboxed" 'Project hooks' "$(cat "$T/../README.md")"
+  # no code path reads or binds the old shared config dir any more
+  eq  "cfg: nothing refers to the old shared claude-config" "0" "$(grep -c 'STATE/claude-config' "$SRC")"
+else FAILS+=("itemB: sandbox_for missing"); fi
+
+# ---- itemB: Claude must never load user-level settings or keep a resumable session ---------------
+eq "claude: only project settings are loaded (no user CLAUDE.md)" "1" "$(printf '%s\n' "${CLAUDE_COMMON[@]}" | grep -cx -- '--setting-sources')"
+has "claude: the setting source is the project" '--setting-sources project' "${CLAUDE_COMMON[*]}"
+has "claude: sessions are not persisted"         '--no-session-persistence' "${CLAUDE_COMMON[*]}"
+eq "claude: no run resumes an old session" "0" "$(printf '%s\n%s\n' "$(sed -n '/^run_claude()/,/^}/p' "$SRC")" "$(sed -n '/^probe_usage()/,/^}/p' "$SRC")" | grep -cE -- '--resume|--continue')"
+# ---- itemA: the proxies themselves (local daemons on random ports, no outside network) --------
+if declare -F agent_proxy_start >/dev/null && command -v tinyproxy >/dev/null && command -v socat >/dev/null; then
+  # a changed allowlist restarts that agent's proxy only
+  proxy_restart() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; AGENT_PROXY_PORT_BASE=$(( 20000 + RANDOM % 20000 ))
+    trap 'for p in "$st"/*/*/*.pid "$st"/*/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$st"' EXIT
+    agent_hosts() { case $1 in opencode) echo '^one\.example$' ;; kilo) echo '^two\.example$' ;; esac; }
+    agent_proxy_start opencode >/dev/null 2>&1 || { echo start-failed; return 0; }
+    agent_proxy_start kilo >/dev/null 2>&1 || { echo start-failed; return 0; }
+    o1=$(cat "$STATE/egress/opencode/tinyproxy.pid"); k1=$(cat "$STATE/egress/kilo/tinyproxy.pid")
+    agent_hosts() { case $1 in opencode) echo '^three\.example$' ;; kilo) echo '^two\.example$' ;; esac; }
+    agent_proxy_start opencode >/dev/null 2>&1
+    o2=$(cat "$STATE/egress/opencode/tinyproxy.pid"); k2=$(cat "$STATE/egress/kilo/tinyproxy.pid")
+    echo "opencode=$([[ $o1 != $o2 ]] && echo restarted || echo kept) kilo=$([[ $k1 == $k2 ]] && echo kept || echo restarted)" )
+  eq "egress: an allowlist change restarts only that agent's proxy" "opencode=restarted kilo=kept" "$(proxy_restart)"
+  # a peer's host, a raw IP and GitHub are refused with 403 (filtered), never 502 (upstream tried)
+  peer_refusal() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; port=$(( 20000 + RANDOM % 20000 ))
+    trap 'for p in "$st"/*/*/*.pid "$st"/*/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf "$st"' EXIT
+    AGENT_PROXY_PORT_BASE=$port
+    agent_hosts() { case $1 in opencode) echo '^allowed\.example$' ;; kilo) echo '^peer\.example$' ;; esac; }
+    agent_proxy_start opencode >/dev/null 2>&1 || { echo no-proxy; return 0; }
+    code() { exec 3<>"/dev/tcp/127.0.0.1/$port" || { echo none; return; }
+      printf 'CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' "$1" "$1" >&3
+      local line=; read -r -t 5 line <&3; exec 3>&-
+      sed -nE 's/.* ([0-9]{3}) .*/\1/p' <<<"$line"; }
+    echo "peer=$(code peer.example) ip=$(code 1.2.3.4) github=$(code github.com)" )
+  eq "egress: a peer's host, a raw IP and GitHub get 403, not 502" "peer=403 ip=403 github=403" "$(peer_refusal)"
+  # an open port is not readiness: another listener there must never be bridged into a sandbox
+  foreign() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; port=$(( 20000 + RANDOM % 20000 )); d=$st/egress/x
+    socat TCP-LISTEN:$port,bind=127.0.0.1,fork,reuseaddr /dev/null & f=$!
+    trap 'kill $f $(cat "$d"/*.pid 2>/dev/null) 2>/dev/null; rm -rf "$st"' EXIT
+    for _ in $(seq 40); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.05; done
+    egress_start "$d" "$port" '^a$' >/dev/null 2>&1; a="$? $([[ -S $d/proxy.sock ]] && echo sock || echo nosock)"
+    egress_start "$d" "$port" '^a$' >/dev/null 2>&1; a+=" $?"
+    kill $f; wait $f 2>/dev/null
+    egress_start "$d" "$port" '^a$' >/dev/null 2>&1; a+=" $? $([[ -S $d/proxy.sock ]] && echo sock || echo nosock)"
+    p=$(cat "$d/tinyproxy.pid"); rm "$d/active"   # a daemon with no record of its policy is replaced
+    egress_start "$d" "$port" '^a$' >/dev/null 2>&1; a+=" $? $([[ $(cat "$d/tinyproxy.pid") != "$p" ]] && echo new || echo same)"
+    echo "$a" )
+  eq "egress: a foreign listener is never taken for the agent's proxy" "1 nosock 1 0 sock 0 new" "$(foreign)"
+else echo "skip: proxy integration tests (tinyproxy or socat unavailable)"; fi
+# learn mode must never rewrite the filter of a proxy a real sandbox is using
+learn_iso() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; AGENT_PROXY_PORT_BASE=19100
+  egress_start() { echo "$1 $2"; }
+  { agent_proxy_start opencode 0; agent_proxy_start opencode 1; } | sed "s#^$st/##"
+  rm -rf "$st" )
+eq "egress: learn mode uses its own dir and port" "egress/opencode 19100
+egress-learn/opencode 19200" "$(learn_iso)"
+# learning allows every host, so it must run on isolated state holding only the login, never the
+# agent's real writable home/data (session history, bot credentials beyond the login)
+learn_state() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
+  egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+  repo=$st/r; mkdir -p "$repo"; git -C "$repo" init -q
+  agent_dirs kilo; mkdir -p "$AHOME" "$ADATA/kilo-uts"
+  echo HISTORY > "$ADATA/session.json"
+  echo '{"grant":{"key":"learn-credential-1","refresh":"learn-refresh-0001"}}' > "$ADATA/kilo-uts/production.active.cred"
+  echo HOSTSECRET > "$st/host-secret"; ln -s "$st/host-secret" "$ADATA/kilo-uts/production.evil.cred"
+  AGENT_LEARN=1 sandbox_for "$repo" kilo >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+  ld=$STATE/egress-learn/state/kilo/data
+  # the sandbox could have redirected a destination: a rebuild must not write through it
+  mkdir -p "$st/hostdir"; echo HOSTDATA > "$st/hostdir/production.active.cred"
+  rm -rf "$ld/kilo-uts"; ln -s "$st/hostdir" "$ld/kilo-uts"
+  rm -f "$STATE/egress-learn/seeded/kilo"   # a new learn run seeds again
+  AGENT_LEARN=1 sandbox_for "$repo" kilo >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+  printf '%s %s %s %s %s\n' "$(jq -r .grant.key "$ld/kilo-uts/production.active.cred" 2>/dev/null)" \
+    "$([[ -e $ld/session.json ]] && echo leaked || echo clean)" \
+    "$([[ -e $ld/kilo-uts/production.evil.cred ]] && echo leaked || echo clean)" \
+    "$(printf '%s\n' "${SANDBOX[@]}" | grep -cE "^($ADATA|$AHOME)(/|$)")" \
+    "$(cat "$st/hostdir/production.active.cred")"
+  rm -rf "$st" )
+eq "egress: learning gets isolated state with only real login files" "learn-credential-1 clean clean 0 HOSTDATA" "$(learn_state)"
+# the learn switch belongs to learn-hosts: never inherited from the environment
+has "learn: AGENT_LEARN starts at 0 (not from the environment)" 'AGENT_LEARN=0' "$(sed -n '/^AGENT_LEARN=/p' "$SRC")"
+has "learn: learn-hosts is the one place that turns it on" 'AGENT_LEARN=1' "$(sed -n '/^learn_hosts() {/,/^}/p' "$SRC")"
+# a model-list refresh that would build an agy sandbox waits for (or yields to) a running tick
+mf() ( st=$(mktemp -d); STATE=$st
+  eval "$(sed -n '/^model_refresh() {/,/^}/p' "$SRC")"
+  model_refresh echo ran
+  exec 9>"$st/lock"; flock -n 9
+  cached() { echo "cached=${MODELS_CACHED_ONLY:-0}"; }
+  model_refresh cached
+  rm -rf "$st" )
+mf2() ( st=$(mktemp -d); STATE=$st; unset TICK_LOCKED; pair_unchanged() { return 1; }
+  eval "$(sed -n '/^model_refresh() {/,/^}/p' "$SRC")"
+  model_refresh eval 'echo "cached=${MODELS_CACHED_ONLY:-0}"'; rm -rf "$st" )
+eq "cli: a swapped pair leaves the refresh on the cached list" "cached=1" "$(mf2)"
+eq "cli: a tick holding the lock leaves the refresh on the cached list" "$(printf 'ran\ncached=1')" "$(mf)"
+# cached-only never lists models (that can start an agy sandbox), even with a stale cache
+mc() ( st=$(mktemp -d); STATE=$st; FREE_SKIP=(); echo kilo:x:free > "$st/models.txt"; touch -d '3 days ago' "$st/models.txt"
+  agy_models() { echo listed >> "$st/listed"; }; timeout() { echo listed >> "$st/listed"; }
+  eval "$(sed -n '/^list_free_models() {/,/^}/p' "$SRC")"
+  MODELS_CACHED_ONLY=1; list_free_models; [[ -e $st/listed ]] && echo listed
+  rm -rf "$st" )
+eq "cli: a cached-only listing starts no discovery" "kilo:x:free" "$(mc)"
+# the selftest's kilo login column comes from this run's probe only, never an earlier marker
+sl() ( st=$(mktemp -d); STATE=$st; LOGS=$st; FREE_AGENTS=(kilo:x); KILO_LOGIN_OK=$st/ok; KILO_LOGIN_MARK=$st/mark
+  date > "$KILO_LOGIN_OK"; date > "$KILO_LOGIN_MARK"
+  run_free() { : > "$LOGS/kilo-1-selftest.jsonl"; [[ -z $1$probe ]] || { [[ -n $probe ]] && echo "$probe" > "$KILO_PROBE_RUN"; }; }
+  leak_check() { :; }
+  for probe in "" ok signed-out; do selftest | sed 's/.*login=//'; done
+  rm -rf "$st" )
+eq "selftest: login reflects only this run's probe" "$(printf 'unknown\nok\nsigned-out')" "$(sl 2>/dev/null)"
+# a learned pattern must keep its regex escapes when pasted, and an agent that wasn't exercised
+# must not get an empty list (config_errors rejects it, and every tick then does no work)
+learn_decl_out() ( st=$(mktemp -d); STATE=$st
+  mkdir -p "$st/egress-learn/opencode"
+  printf '%s\n' 'CONNECT   Dec 19 20:00:00 [1]: Request (file descriptor 4): CONNECT api.example.com:443 HTTP/1.1' \
+    > "$st/egress-learn/opencode/tinyproxy.log"
+  learn_decl opencode; learn_decl vibe
+  rm -rf "$st" )
+eq "egress: learned declarations are quoted, and an unexercised agent gets no empty list" "AGENT_HOSTS_OPENCODE=(
+  '^api\.example\.com$'
+)
+# AGENT_HOSTS_VIBE: not exercised, no hosts observed (its list is unchanged)" "$(learn_decl_out)"
 # ---- item3: with real bwrap, one agent's credentials are invisible from another agent's sandbox
 bwrap_works() { bwrap --unshare-all --clearenv --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \
                        --proc /proc --dev /dev -- /usr/bin/true >/dev/null 2>&1; }
@@ -865,24 +1210,43 @@ if declare -F sandbox_for >/dev/null && bwrap_works; then
   # seen_by <agent>: the canaries visible inside that agent's sandbox, one per line
   seen_by() ( a=$1; repo=$(mktemp -d); st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; mkdir -p "$STATE"
     HOME=$repo/home; mkdir -p "$HOME"; git -C "$repo" init -q
-    egress_up() { return 0; }; mkdir -p "$STATE/egress"; : > "$STATE/egress/proxy.sock"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }; mkdir -p "$STATE/egress"; : > "$STATE/egress/proxy.sock"
     mkdir -p "$AGENT_ROOT"/{opencode/data,opencode/home,kilo/data,vibe/home/.vibe,agy/data/keyrings,claude/home} "$STATE/claude-config"
+    CLAUDE_CFG_TEMPLATE=$st/claude-template; mkdir -p "$CLAUDE_CFG_TEMPLATE"
     echo CANARY-opencode      > "$AGENT_ROOT/opencode/data/auth.json"
     echo CANARY-kilo          > "$AGENT_ROOT/kilo/data/auth.json"
     echo CANARY-vibe          > "$AGENT_ROOT/vibe/home/.vibe/.env"
     echo CANARY-agy           > "$AGENT_ROOT/agy/data/keyrings/login.keyring"
-    echo CANARY-claude        > "$STATE/claude-config/canary.txt"
+    echo CANARY-claude        > "$CLAUDE_CFG_TEMPLATE/canary.txt"
+    echo CANARY-old-claude    > "$STATE/claude-config/canary.txt"
     echo CANARY-opencode-home > "$AGENT_ROOT/opencode/home/note"
     sandbox_for "$repo" "$a" >/dev/null || { echo "sandbox_for failed"; rm -rf "$repo"; return 0; }
+    echo CANARY-opencode-home > "$AGENT_ROOT/opencode/home/note"
+    sandbox_for "$repo" "$a" >/dev/null
     "${SANDBOX[@]}" -- /usr/bin/grep -rhF -e CANARY-opencode -e CANARY-kilo -e CANARY-vibe -e CANARY-agy \
-      -e CANARY-claude -e CANARY-opencode-home "$AGENT_ROOT" "$STATE/claude-config" 2>/dev/null | sort -u
-    rm -rf "$repo" "$st" )
+      -e CANARY-claude -e CANARY-old-claude -e CANARY-opencode-home "$AGENT_ROOT" "$CLAUDE_CFG_DIR" "$STATE/claude-config" 2>/dev/null | sort -u
+    cleanup_claude_cfg; rm -rf "$repo" "$st" )
   eq "canary: opencode sees its own login and home" "CANARY-opencode
 CANARY-opencode-home" "$(seen_by opencode)"
   eq "canary: kilo sees only its own"               "CANARY-kilo"   "$(seen_by kilo)"
   eq "canary: agy sees only its own"                "CANARY-agy"    "$(seen_by agy)"
   eq "canary: vibe sees only its own"               "CANARY-vibe"   "$(seen_by vibe)"
   eq "canary: claude sees only its own"             "CANARY-claude" "$(seen_by claude)"
+  # itemE: files written in repo A's home/cache are gone when the agent runs in repo B; auth stays
+  repo_canary() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$STATE/agents; HOME=$st/home; mkdir -p "$HOME"
+    egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }; mkdir -p "$STATE/egress"; : > "$STATE/egress/proxy.sock"
+    a=$st/a; b=$st/b; mkdir -p "$a" "$b"; git -C "$a" init -q; git -C "$b" init -q
+    sandbox_for "$a" opencode >/dev/null || { echo failed; rm -rf "$st"; return 0; }
+    "${SANDBOX[@]}" -- /usr/bin/bash -c 'echo SECRET > "$HOME/canary"; echo SECRET > "$XDG_CACHE_HOME/canary"'
+    sandbox_for "$a" opencode >/dev/null
+    same=$("${SANDBOX[@]}" -- /usr/bin/bash -c 'grep -rlF SECRET "$HOME" "$XDG_CACHE_HOME" 2>/dev/null | wc -l')
+    mkdir -p "$AGENT_ROOT/opencode/data"; echo AUTH > "$AGENT_ROOT/opencode/data/auth.json"
+    sandbox_for "$b" opencode >/dev/null
+    other=$("${SANDBOX[@]}" -- /usr/bin/bash -c 'grep -rlF SECRET "$HOME" "$XDG_CACHE_HOME" 2>/dev/null | wc -l')
+    printf 'same=%s other=%s auth=%s\n' "$same" "$other" \
+      "$("${SANDBOX[@]}" -- /usr/bin/bash -c 'cat "$XDG_DATA_HOME/auth.json" 2>/dev/null')"
+    rm -rf "$st" )
+  eq "canary: repo A's home/cache are invisible on repo B, auth survives" "same=2 other=0 auth=AUTH" "$(repo_canary)"
 else echo "skip: item3 canary scans (bwrap or sandbox_for unavailable)"; fi
 # ---- item3: migration between the old shared dirs and the per-agent layout -------------------
 mig_fixture() ( umask 077; d=$(mktemp -d)
@@ -1004,11 +1368,148 @@ if declare -F replay_unpushed >/dev/null; then
     replay_unpushed; echo "unpushed=$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l) stale=$(ls "$STATE/unpushed/stale"/*.patch 2>/dev/null | wc -l)" )
   eq "replay: a patch touching .github/actions is shelved" "unpushed=0 stale=1" "$(rp)"
 else FAILS+=("item4: replay_unpushed missing"); fi
+orphan() ( st=$(mktemp -d); STATE=$st; mkdir -p "$st/unpushed"; echo '{"repo":"x"}' > "$st/unpushed/x.json"
+  notify() { :; }; log() { :; }
+  DRY_RUN=1; replay_unpushed; a=$([[ -f $st/unpushed/x.json ]] && echo kept || echo moved)
+  DRY_RUN=0; replay_unpushed; echo "$a $([[ -f $st/unpushed/stale/x.json && ! -e $st/unpushed/x.json ]] && echo shelved || echo stuck)"
+  rm -rf "$st" )
+eq "replay: a record whose patch is gone is shelved (not in a dry run)" "kept shelved" "$(orphan)"
+# saved work ages out, and saved fixes are still finished, when no work slot is free
+fixonly() ( st=$(mktemp -d); STATE=$st; mkdir -p "$st/unpushed"; notify() { :; }; log() { :; }; DRY_RUN=0
+  mk() { echo "{\"repo\":\"r\",\"kind\":\"$2\"}" > "$st/unpushed/$1.json"; : > "$st/unpushed/$1.patch"; }
+  mk new discovery; mk fix fix; mk old discovery; touch -d '30 days ago' "$st/unpushed/old.json"
+  replay_fix() { echo "fix:${1##*/}"; rm "$1" "$2"; return 0; }; prep_worktree() { echo prepared; return 1; }
+  replay_unpushed sweep; [[ -f $st/unpushed/fix.json && ! -f $st/unpushed/old.json ]] && echo swept
+  replay_unpushed fix; replay_unpushed fix; echo "$(ls "$st/unpushed/"*.json | wc -l) $(ls "$st/unpushed/stale/"*.json | wc -l)"
+  rm -rf "$st" )
+eq "replay: with no free slot only fixes publish, and old work still expires" $'swept\nfix:fix.json\n1 1' "$(fixonly)"
+# a script or config swapped after it was loaded must not be used under the lock
+pair() ( st=$(mktemp -d); HERE=$st; SELF=$st/a.sh; : > "$SELF"; echo x=1 > "$st/config.sh"
+  SELF_ID=$(stat -L -c %d:%i "$SELF"); CONFIG_ID=$(config_id)
+  pair_unchanged && a=same || a=changed
+  echo x=2 > "$st/c"; mv "$st/c" "$st/config.sh"; pair_unchanged && b=same || b=changed
+  CONFIG_ID=$(config_id); : > "$st/n"; mv "$st/n" "$SELF"; pair_unchanged && c=same || c=changed
+  echo "$a $b $c"; rm -rf "$st" )
+eq "lock: a swapped script or config is noticed" "same changed changed" "$(pair)"
+# end to end: a command that loaded the old files and reaches the lock after a swap refuses to run
+late() ( st=$(mktemp -d); cp "$SRC" "$st/autopilot.sh"; cp "$W/config.sh" "$st/config.sh"
+  sed -i 's/^lock_cli() {.*/&\n  [[ -z ${SWAP:-} ]] || { cp "$HERE\/$SWAP" "$HERE\/n" \&\& mv "$HERE\/n" "$HERE\/$SWAP"; }/' "$st/autopilot.sh"
+  for f in autopilot.sh config.sh; do SWAP=$f bash "$st/autopilot.sh" migrate-agents 2>&1 | grep -c 'changed while'; done
+  bash "$st/autopilot.sh" migrate-agents 2>&1 | grep -c '^migrated'
+  : > "$st/PAUSE"; bash "$st/autopilot.sh" learn-hosts 2>&1 | grep -c 'PAUSE file present'
+  bash "$st/autopilot.sh" models 2>&1 | grep -c 'PAUSE file present'
+  rm -rf "$st" )
+eq "cli: a swapped pair is refused, and PAUSE stops learn-hosts and models" $'1\n1\n1\n1\n1' "$(late)"
+# a command without the lock must not drop the running tick's unverified credentials
+keeppend() ( st=$(mktemp -d); mkdir "$st/state"; cp "$SRC" "$st/autopilot.sh"; cp "$W/config.sh" "$st/config.sh"
+  unset TICK_LOCKED; exec 9>"$st/state/lock"; flock -n 9
+  for c in version tick; do : > "$st/state/kilo-secret-pending"; STATE=$st/state bash "$st/autopilot.sh" $c >/dev/null 2>&1 9>&-
+    [[ -e $st/state/kilo-secret-pending ]] && printf 'kept ' || printf 'lost '; done
+  rm -rf "$st" )
+eq "secrets: only the lock holder drops pending kilo values" "kept kept " "$(keeppend)"
+# recovery: resolve a declined thread only when its reply is known to be there, or was just posted
+ff() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=origin OWNER=o LABEL=autopilot
+  eval "$(sed -n '/^finish_fix() {/,/^}/p' "$SRC")"
+  log() { :; }; record_push() { :; }; safe_text() { :; }; git() { :; }; thread_replied() { return $want; }
+  gh() { case "$*" in *addPullRequestReviewThreadReply*) printf 'reply ';; *resolveReviewThread*) printf 'resolve ';; esac >> "$st/acts"; }
+  for want in 0 1 2; do : > "$st/acts"
+    finish_fix r 1 b '{"threads":[{"id":"t1"}]}' '{"declined":[{"thread_id":"t1","reason":"no"}]}' 0 1
+    printf '[%s]' "$(cat "$st/acts")"; done
+  rm -rf "$st" )
+eq "fix replay: an unknown reply state leaves the thread open" "[resolve ][reply resolve ][]" "$(ff)"
+# PAUSE: status and doctor must not list models (listing agy's starts its sandbox)
+pm() ( st=$(mktemp -d); STATE=$st; HERE=$st; FREE_SKIP=(); unset MODELS_CACHED_ONLY; : > "$st/PAUSE"; echo kilo:x:free > "$st/models.txt"
+  touch -d '3 days ago' "$st/models.txt"; eval "$(sed -n '/^list_free_models() {/,/^}/p' "$SRC")"
+  agy_models() { echo started >> "$st/started"; }; timeout() { echo started >> "$st/started"; }
+  list_free_models; [[ -e $st/started ]] && echo started; rm -rf "$st" )
+eq "cli: PAUSE leaves model listing on the cache" "kilo:x:free" "$(pm)"
+# a threads-only retry repeats no side effects, keeps the file fallback, and reports what is left
+ft() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=origin OWNER=o LABEL=autopilot; : > "$st/acts"
+  eval "$(sed -n '/^finish_fix() {/,/^}/p' "$SRC")"
+  log() { :; }; record_push() { printf 'push ' >> "$st/acts"; }; add_label() { :; }; safe_text() { :; }
+  git() { [[ "$*" == *"--name-only abc HEAD"* ]] && echo f.sh; }
+  gh() { case "$*" in *resolveReviewThread*) printf 'resolve ' >> "$st/acts"; [[ -z $down ]];; *) printf 'other ' >> "$st/acts";; esac; }
+  pr='{"head":"abc","threads":[{"id":"t1","path":"f.sh","reply":"reopened"}]}'
+  for down in "" 1; do finish_fix r 1 b "$pr" '{"needs_human":true}' 1 2; echo "$? ${FINISH_LEFT[*]-}"; done
+  cat "$st/acts"; [[ -e $st/reopened/r-1 ]] && echo reopened; rm -rf "$st" )
+eq "fix replay: a threads-only retry redoes nothing else and reports failures" $'0 \n1 t1\nresolve resolve ' "$(ft)"
+# PAUSE stops every command that starts an agent
+for c in usage selftest learn-hosts trial; do
+  has "cli: PAUSE stops $c" 'refuse_paused' "$(grep -E -A1 "^ +$c\)" "$SRC")"
+done
+# kilo must not start when its credential can't be recorded
+ks() ( eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"; STATE=/nonexistent; mktemp() { return 1; }
+  kilo_secret_snapshot observe; echo $? )
+eq "secrets: a snapshot that can't be saved is an error" "1" "$(ks)"
+# a run whose credential couldn't be recorded yields no result, even with usable output
+snaprun() ( d=$(mktemp -d); LOGS=$d AGENT_CFG=$d; mkdir "$d/opencode"; echo '{"permission":{"bash":{}}}' > "$d/opencode/opencode.json"
+  eval "$(sed -n '/^run_free() {/,/^}/p' "$SRC")"
+  log() { :; }; fail() { :; }; free_cmd() { :; }; agent_config() { :; }; free_result() { echo '{"done":true}'; }
+  free_step() { cat >/dev/null; return "$SNAP_RC"; }
+  out=$(run_free kilo:x "$d" '{}' t <<<p); echo "$? [$out]"; rm -rf "$d" )
+eq "secrets: run_free drops the result of a run whose credential wasn't recorded" "3 []" "$(snaprun)"
+# a dry run must not retire saved work
+dry() ( st=$(mktemp -d); STATE=$st HERE=$st DRY_RUN=1 REPLAY_DAYS=7; mkdir "$st/unpushed"
+  for f in replay_unpushed shelve_unpushed retire_fix; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
+  eval "$(grep '^retire_fix() ' "$SRC")"
+  log() { :; }; notify() { :; }; GREP=grep
+  echo '{"repo":"r","kind":"fix"}' > "$st/unpushed/a.json"; echo '{"repo":"r","kind":"fix","threads_only":true}' > "$st/unpushed/b.json"
+  touch "$st/unpushed/a.patch" "$st/unpushed/b.patch"; touch -d '30 days ago' "$st"/unpushed/*.json
+  replay_unpushed sweep; ls "$st/unpushed" | tr '\n' ' '; rm -rf "$st" )
+eq "replay: a dry run retires nothing" "a.json a.patch b.json b.patch " "$(dry)"
+# a failed hand-off stays owed: comment first, then the label
+esc() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=origin OWNER=o LABEL=autopilot; : > "$st/acts"
+  eval "$(sed -n '/^finish_fix() {/,/^}/p' "$SRC")"
+  log() { :; }; record_push() { :; }; safe_text() { :; }; git() { :; }
+  add_label() { printf 'label ' >> "$st/acts"; [[ $down != label ]]; }
+  gh() { printf 'comment ' >> "$st/acts"; [[ $down != comment ]]; }
+  run() { down=$1; finish_fix r 1 b "{\"head\":\"a\",\"replayed\":true,\"escalate\":\"$3\",\"threads\":[]}" '{"needs_human":true}' 0 "$2"; echo "$? $FINISH_ESCALATE"; }
+  run comment 1 ""; run label 2 comment; run "" 2 label; cat "$st/acts"; rm -rf "$st" )
+eq "fix replay: a failed comment or label is retried until both land" $'1 comment\n1 label\n0 \ncomment comment label label ' "$(esc)"
+# an unreadable thread is queued only if this fix had chosen it for resolving
+unsure() ( st=$(mktemp -d); STATE=$st; mkdir "$st/reopened"; WT_DIR=$st REMOTE=origin OWNER=o LABEL=autopilot GREP=grep
+  eval "$(sed -n '/^finish_fix() {/,/^}/p' "$SRC")"
+  log() { :; }; record_push() { :; }; git() { :; }; thread_moved() { return 2; }
+  pr='{"head":"a","threads":[{"id":"t1","seen":"x"},{"id":"t2","seen":"x"}]}'
+  finish_fix r 1 b "$pr" '{"fixed":["t2"]}' 1; echo "${FINISH_LEFT[*]-}"; rm -rf "$st" )
+eq "fix replay: a lookup failure doesn't turn an unaddressed thread into a resolution" "t2" "$(unsure)"
+# giving up on threads tells the owner, unless the PR is over
+ab() ( eval "$(sed -n '/^abandon_threads() {/,/^}/p' "$SRC")"; log() { :; }; retire_fix() { :; }
+  notify() { printf 'told:%s ' "${3##*: }"; }
+  for w in "the PR is parked (x)" "the PR is MERGED"; do abandon_threads j p '{"repo":"r","n":1,"threads":[{"id":"t"}]}' "$w"; done )
+eq "fix replay: giving up on threads notifies the owner unless the PR is over" "told:the PR is parked (x) " "$(ab)"
+has "prompt: a replay's watermark covers only comments the agent was shown" \
+  'elif ($follow | length) <= 2500 then ($later | last) // $f else $f end).createdAt' "$(cat "$SRC")"
+# ledger replacements are made beside the ledgers
+tmpd() ( eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  has_=$(declare -f kilo_secret_snapshot | grep -c 'mktemp "$STATE/.kilo-'); echo "$has_" )
+eq "secrets: history and pending are replaced by a rename inside state/" "1" "$(tmpd)"
+has "cli: kilo-login uses the managed-account login" 'kilo account login --device' "$(sed -n '/kilo-login)/,/;;/p' "$SRC")"
+# a signal during verification leaves no copy of the grant behind
+vg() ( d=$(mktemp -d); AGENT_ROOT=$d/a; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$d/bin" "$d/tmp"
+  touch "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite" "$d/cred"
+  printf '#!/bin/sh\nkill -TERM "$PPID"\n' > "$d/bin/timeout"; printf '#!/bin/sh\n' > "$d/bin/kilo"; chmod 755 "$d/bin/"*
+  eval "$(sed -n '/^kilo_verify_grant() {/,/^}/p' "$SRC")"; plain_path() { :; }
+  PATH=$d/bin:$PATH TMPDIR=$d/tmp kilo_verify_grant "$d/cred"; echo "$? $(ls "$d/tmp" | wc -l)"; rm -rf "$d" )
+eq "secrets: a signal during verification removes the copied grant and keyring" "143 0" "$(vg)"
+# a failed copy of a ledger must not replace it
+sc() ( set -o pipefail; d=$(mktemp -d); STATE=$d; echo old > "$d/kilo-secret-history"; echo p > "$d/kilo-secret-pending"
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"; kilo_active_credential() { return 1; }
+  for bad in history pending; do
+    kilo_secret_shape() { local v; read -r v; [[ ($bad == history && $v == old) || ($bad == pending && $v == p) ]] && return 2; echo "$v"; }
+    kilo_secret_snapshot; printf '%s ' "$?" "$(cat "$d/kilo-secret-history")" "$(cat "$d/kilo-secret-pending")"
+  done; rm -rf "$d" )
+eq "secrets: a ledger that can't be copied is left as it was" "1 old p 1 old p " "$(sc)"
+pc() ( d=$(mktemp -d); STATE=$d DRY_RUN=1; touch "$d/kilo-secret-pending"
+  eval "$(sed -n '/^kilo_secret_pending_cleanup() {/,/^}/p' "$SRC")"; kilo_secret_pending_cleanup; ls "$d"; rm -rf "$d" )
+eq "secrets: a dry run keeps the pending credentials" "kilo-secret-pending" "$(pc)"
+has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
-  # stuck protected unicode secret pushfail recover recover-replied base-merge base-merge-bad
+  # stuck protected unicode secret pushfail rewound reparked interrupted recover recover-replied
+  # recover-old base-merge base-merge-bad resolve-down recover-moved threads-removed resolve-later old-record
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1041,10 +1542,12 @@ if declare -F replay_fix >/dev/null; then
     git -C "$wt" format-patch -q --stdout --diff-merges=first-parent HEAD^..HEAD > "$root/x.patch"
     git -C "$wt" checkout -q side; git -C "$wt" reset -q --hard "$head"
     git -C "$wt" remote add origin "$remote"; git -C "$wt" push -q origin side; git -C "$wt" fetch -q origin
+    [[ $mode == recover-moved ]] && threads=$(jq -c '.[0].seen = "2026-01-02T00:00:00Z"' <<<"$threads")
+    [[ $mode == old-record ]] || threads=$(jq -c 'map(.seen //= "2030-01-01T00:00:00Z")' <<<"$threads")
     case $mode in
       moved) git -C "$wt" checkout -q side; echo other >> "$wt/f"; git -C "$wt" commit -qam other
              git -C "$wt" push -q origin side; git -C "$wt" checkout -q --detach "$head"; git -C "$wt" fetch -q origin ;;
-      recover|recover-replied) git -C "$wt" push -q origin "$fix:refs/heads/side"; git -C "$wt" fetch -q origin
+      recover|recover-replied|recover-old|recover-moved) git -C "$wt" push -q origin "$fix:refs/heads/side"; git -C "$wt" fetch -q origin
              git -C "$wt" checkout -q --detach "$fix" ;;
     esac
     # push_wt pushes https://github.com/$OWNER/r.git: send that to the local remote
@@ -1055,6 +1558,7 @@ if declare -F replay_fix >/dev/null; then
       --arg base_sha "$base_sha" --arg engine opencode:x --argjson result "$result" --argjson threads "$threads" \
       '{kind:"fix", repo:$repo, n:$n, branch:$branch, head:$head, commit:$commit, base_sha:$base_sha,
         engine:$engine, result:$result, threads:$threads, cr_body_issues:""}' > "$STATE/unpushed/x.json"
+    [[ $mode == threads-removed ]] && { jq -c '.threads_only = true' "$STATE/unpushed/x.json" > "$root/t" && cp "$root/t" "$STATE/unpushed/x.json"; }
     case $mode in
       closed)      jq -n '{state:"CLOSED",labels:[{name:"autopilot"}]}' ;;
       merged)      jq -n '{state:"MERGED",labels:[{name:"autopilot"}]}' ;;
@@ -1063,31 +1567,84 @@ if declare -F replay_fix >/dev/null; then
       *)           jq -n '{state:"OPEN",labels:[{name:"autopilot"}]}' ;;
     esac > "$root/pr.json"
     : > "$root/actions"; rm -f "$root/replied"; [[ $mode == recover-replied ]] && touch "$root/replied"
-    prep_worktree() { WT_DIR=$root/wt; REMOTE=origin; }
+    prep_worktree() { WT_DIR=$root/wt; REMOTE=origin; git -C "$root/wt" fetch -q origin 2>/dev/null; }
     add_label() { echo "label $3" >> "$root/actions"; }
     fail() { :; }; log() { :; }; notify() { echo "notify ${4%% *}" >> "$root/actions"; }
-    gh() { local a tid=""; for a in "$@"; do [[ $a == id=* ]] && tid=${a#id=}; done
+    gh() { local a tid="" c; for a in "$@"; do [[ $a == id=* ]] && tid=${a#id=}; done
       case "$*" in
-        *"pr view"*) cat "$root/pr.json" ;;
-        *resolveReviewThread*) echo "resolve $tid" >> "$root/actions"; echo '{}' ;;
+        *"pr view"*) if [[ $mode == reparked ]]; then
+            c=$(cat "$root/views" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "$root/views"
+            if (( c >= 2 )); then jq -n '{state:"OPEN",labels:[{name:"autopilot"},{name:"autopilot-needs-human"}]}'; else cat "$root/pr.json"; fi
+          else cat "$root/pr.json"; fi ;;
+        *resolveReviewThread*) echo "resolve $tid" >> "$root/actions"; echo '{}'
+          [[ ! -e $root/down ]] ;;
         *addPullRequestReviewThreadReply*) echo "reply $tid" >> "$root/actions"; echo '{}' ;;
-        *"comments(last:100)"*) if [[ -f $root/replied ]]; then
-            jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[{author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"}]}}}}'
-          else echo '{"data":{"node":{"comments":{"nodes":[]}}}}'; fi ;;
+        *"comments(last:100)"*) case $mode in
+            recover-replied|resolve-down|resolve-later) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
+              {author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"},
+              {author:{login:"coderabbitai"},body:"For clarity, still applies"},
+              {author:{login:$o},body:"Not applying this: not a bug\n\n_(pr-autopilot)_"}]}}}}' ;;
+            recover-old) jq -n --arg o "$OWNER" '{data:{node:{comments:{nodes:[
+              {author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"},
+              {author:{login:"coderabbitai"},body:"For clarity, still applies"}]}}}}' ;;
+            recover-moved) echo '{"data":{"node":{"comments":{"nodes":[{"author":{"login":"coderabbitai"},"createdAt":"2026-01-03T00:00:00Z","body":"new point"}]}}}}' ;;
+            old-record) echo '{"data":{"node":{"comments":{"nodes":[{"author":{"login":"coderabbitai"},"createdAt":"2026-01-01T00:00:00Z","body":"finding"}]}}}}' ;;
+            *) echo '{"data":{"node":{"comments":{"nodes":[]}}}}' ;;
+          esac ;;
         *) return 0 ;;
       esac; }
+    # the branch changes after it was checked, just before the push
+    [[ $mode == rewound ]] && sign_new() { git --git-dir "$remote" update-ref -d refs/heads/side; return 1; }
     before=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
+    if [[ $mode == interrupted ]]; then
+      # simulate a tick killed after pushing the replayed commit, before finish_fix ran; signing
+      # rewrites the replayed commit (new id) before the push, so the sidecar must track that id
+      saved_finish=$(declare -f finish_fix); finish_fix() { exit 99; }
+      sign_new() { GIT_COMMITTER_DATE="@1900000000 +0000" git -C "$WT_DIR" -c commit.gpgsign=false commit --amend -q --no-edit; return 1; }
+      ( export GIT_COMMITTER_DATE="@2000000000 +0000"; replay_unpushed >/dev/null 2>&1 )
+      eval "$saved_finish"
+      after1=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
+      sc=$(jq -r .commit "$STATE/unpushed/x.json" 2>/dev/null)
+      mid="waiting=$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l) match=$([[ -n $sc && $sc == "$after1" ]] && echo yes || echo no) tried=$([[ -e $STATE/unpushed/x.tried ]] && echo yes || echo no)"
+      replay_unpushed >/dev/null 2>&1
+      after=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
+      printf 'mid[%s] waiting=%s done=%s stale=%s pushed=%s tipchanged=%s actions=%s\n' "$mid" \
+        "$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l)" \
+        "$(ls "$STATE/unpushed/done"/*.json 2>/dev/null | wc -l)" \
+        "$(ls "$STATE/unpushed/stale"/*.json 2>/dev/null | wc -l)" \
+        "$([[ -n $after && $before != "$after" ]] && echo yes || echo no)" \
+        "$([[ $after1 == "$after" ]] && echo no || echo yes)" \
+        "$(tr '\n' ' ' < "$root/actions")"
+      rm -rf "$root"; return 0
+    fi
+    [[ $mode == resolve-* ]] && touch "$root/down"
     replay_unpushed >/dev/null 2>&1
+    if [[ $mode == resolve-* ]]; then
+      echo "kept=$(jq -c '[.threads_only, [.threads[].id]]' "$STATE/unpushed/x.json")"
+      rm "$root/down"; : > "$root/actions"; touch -d '7 hours ago' "$STATE/unpushed/x.tried"
+      if [[ $mode == resolve-later ]]; then
+      git -C "$wt" fetch -q origin; git -C "$wt" checkout -q --detach origin/side; echo later >> "$wt/f"
+      git -C "$wt" commit -qam later; git -C "$wt" push -q origin HEAD:side
+      fi
+      before=$(git --git-dir "$remote" rev-parse -q --verify side)
+      replay_unpushed >/dev/null 2>&1
+    fi
     after=$(git --git-dir "$remote" rev-parse -q --verify side 2>/dev/null)
     printf 'waiting=%s patches=%s done=%s stale=%s blocked=%s tried=%s pushed=%s grades=%s actions=%s\n' \
       "$(ls "$STATE/unpushed"/*.json 2>/dev/null | wc -l)" "$(ls "$STATE/unpushed"/*.patch 2>/dev/null | wc -l)" \
       "$(ls "$STATE/unpushed/done"/*.json 2>/dev/null | wc -l)" \
       "$(ls "$STATE/unpushed/stale"/*.json 2>/dev/null | wc -l)" "$(ls "$STATE/blocked"/*.json 2>/dev/null | wc -l)" \
       "$([[ -e $STATE/unpushed/x.tried ]] && echo yes || echo no)" \
-      "$([[ $before != "$after" ]] && echo yes || echo no)" \
+      "$([[ -n $after && $before != "$after" ]] && echo yes || echo no)" \
       "$(ls "$STATE/grades" 2>/dev/null | wc -l)" "$(tr '\n' ' ' < "$root/actions")" )
   eq "fix replay: pushes for real, finishes the threads and moves the pair to done" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr ok)"
+  eq "fix replay: a branch changed after the check is not written, and the work is kept" \
+     "waiting=1 patches=1 done=0 stale=0 blocked=0 tried=yes pushed=no grades=0 actions=" "$(fr rewound)"
+  eq "fix replay: a PR parked between lookup and push is shelved, not pushed" \
+     "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr reparked)"
+  eq "fix replay: a crash after pushing the replayed commit is recovered, not shelved" \
+     "mid[waiting=1 match=yes tried=no] waiting=0 done=1 stale=0 pushed=yes tipchanged=no actions=reply t1 resolve t1 resolve t2 " "$(fr interrupted)"
   eq "fix replay: a moved branch is shelved with a notification" \
      "waiting=0 patches=0 done=0 stale=1 blocked=0 tried=no pushed=no grades=0 actions=notify shelved " "$(fr moved)"
   for m in closed merged needs-human stuck; do
@@ -1107,6 +1664,18 @@ if declare -F replay_fix >/dev/null; then
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr recover)"
   eq "fix replay: ...and does not reply twice when the reply is there" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t1 resolve t2 " "$(fr recover-replied)"
+  eq "fix replay: an earlier decline on a reopened thread is not this fix's reply" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=reply t1 resolve t1 resolve t2 " "$(fr recover-old)"
+  eq "fix replay: a failed resolve keeps the record and the retry finishes just the threads" \
+     $'kept=[true,["t1","t2"]]\nwaiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t1 resolve t2 ' "$(fr resolve-down)"
+  eq "fix replay: a thread with newer feedback is left for the next round" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=resolve t2 " "$(fr recover-moved)"
+  eq "fix replay: a threads-only record never pushes a fix that was taken off the branch" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=0 actions=notify threads " "$(fr threads-removed)"
+  eq "fix replay: after a later commit the retry resolves nothing and tells the owner" \
+     $'kept=[true,["t1","t2"]]\nwaiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=notify threads ' "$(fr resolve-later)"
+  eq "fix replay: a record without a watermark leaves its threads to the next round" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr old-record)"
   # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
   eq "fix replay: upstream .github changes from a base merge are not held against it" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"
@@ -1192,6 +1761,8 @@ eq "sandbox placeholders: created for a bind and removed after the run" "yes|no|
 # fix79: the host egress daemons outlive a tick, so they must not inherit fd 9 (the tick lock).
 eq "egress daemons: tick lock fd is closed on both spawns" "2" \
   "$(grep -cE '(tinyproxy -c|socat UNIX-LISTEN:).*9>&-' "$SRC")"
+eq "egress daemons: model-refresh lock fd is closed on both spawns" "2" \
+  "$(grep -cE '(tinyproxy -c|socat UNIX-LISTEN:).*8>&- 9>&-' "$SRC")"
 # fix73: the ntfy access token must look like one, and is saved owner-only
 eq "ntfy token: a non-token is refused" "1" "$(printf 'nope' | ( NTFY_AUTH_FILE=$W/nt1/ntfy-auth; set_ntfy_token >/dev/null 2>&1; echo $? ))"
 eq "ntfy token: saved owner-only as a header" "600|Authorization: Bearer tk_abcdefghijklmnopqrstu" "$(printf 'tk_abcdefghijklmnopqrstu' | ( STATE=$W/nt2; mkdir -p $STATE; NTFY_AUTH_FILE=$STATE/ntfy-auth; set_ntfy_token >/dev/null 2>&1; echo "$(stat -c %a $NTFY_AUTH_FILE)|$(cat $NTFY_AUTH_FILE)" ))"
@@ -1209,9 +1780,9 @@ lim_probe() ( root=$(mktemp -d); f=$root/run.jsonl; echo '{}' > "$f"
          api=$(free_limited "$f")
          echo "${plain:-none}|${api:-none}"; rm -rf "$root" )
 eq "rate limits: anchored to API errors, not ordinary stderr" "none|0" "$(lim_probe)"
-anchor_probe() ( orig=( "${AGENT_HOSTS[@]}" ); AGENT_HOSTS=('api.anthropic.com')
+anchor_probe() ( orig=( "${AGENT_HOSTS_OPENCODE[@]}" ); AGENT_HOSTS_OPENCODE=('api.anthropic.com')
          bad=$(config_errors)
-         AGENT_HOSTS=("${orig[@]}"); good=$(config_errors)
+         AGENT_HOSTS_OPENCODE=("${orig[@]}"); good=$(config_errors)
          [[ $bad == *'not anchored'* && -z $good ]] && echo ok || echo "bad=[$bad] good=[$good]" )
 eq "proxies: config_errors requires ^...$ on every host filter" "ok" "$(anchor_probe)"
 deps_probe() ( root=$(mktemp -d); d=$root/repo; mkdir -p "$d/node_modules" "$STATE/deps"
@@ -1232,7 +1803,7 @@ eq "host git: only https/file transports" "1" "$(grep -c 'GIT_ALLOW_PROTOCOL=htt
 eq "prompt fence: PR title is sanitized and inside the data block" "2" \
   "$(grep -cE 'title_safe=|PR title \(untrusted\)' "$SRC")"
 eq "declined threads: never resolved when the reply failed" "1" \
-  "$(grep -c 'addPullRequestReviewThreadReply.*|| continue' "$SRC")"
+  "$(grep -c 'addPullRequestReviewThreadReply.*|| { FINISH_LEFT+=("$tid"); continue; }' "$SRC")"
 eq "discovery branches: second-level names cannot collide in a minute" "2" \
   "$(grep -c 'date +%Y%m%d-%H%M%S' "$SRC")"
 eq "status: repo names are matched literally" "2" "$(grep -c 'GREP -qxF -- "$r"' "$SRC")"
@@ -1249,7 +1820,7 @@ cap() ( # <used today> <max> <command...>: runs it with that counter; "agy" coun
   command() { [[ $1 == -v ]] && return 0; builtin command "$@"; }
   "$@"; r=$?; rm -f "$STATE/agy-runs-$(today)"; return $r )
 # earlier sections stub free_ready: take the real one from the script again
-eval "$(sed -n '/^free_ready() {/p' "$SRC")"
+eval "$(sed -n '/^free_ready() {/,/^}/p' "$SRC")"
 ok  "agy cap: room left, model ready"           cap 5 6 free_ready agy:m
 no  "agy cap: used up, model not ready"         cap 6 6 free_ready agy:m
 ok  "agy cap: other agents are not capped"      cap 6 6 free_ready kilo:m
@@ -1463,7 +2034,337 @@ has "mwg pinned version mwg_version=1.0.2" 'mwg_version=1.0.2' "$(cat "$SRC")"
 has "mwg pinned binary MWG_BIN" 'MWG_BIN="${MWG_BIN:-$MWG_TOOLS/node_modules/.bin/modern-web-guidance}"' "$(cat "$SRC")"
 has "mwg read-only MWG_TOOLS" 'MWG_TOOLS="${MWG_TOOLS:-$HOME/.local/share/pr-autopilot-tools}"' "$(cat "$SRC")"
 has "secret_in intact" 'known_secrets' "$(sed -n '/^secret_in() {/,/^}/p' "$SRC")"
+# Shape-valid Kilo grant fixtures, built at runtime (no secret-looking literals in the suite).
+kilo_tkey() { python3 -c 'import base64,sys; n=int(sys.argv[1]); d=bytes.fromhex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420")+bytes([n])*32+bytes.fromhex("a14403420004")+bytes([n+1])*64; print(base64.urlsafe_b64encode(d).decode().rstrip("="))' "${1:-1}"; }
+kilo_tref() { python3 -c 'import sys; print("kilo_" + chr(97 + int(sys.argv[1]) % 26) * 68)' "${1:-1}"; }
+ks_shape() ( printf '%s\n' keanehatescoding "$(kilo_tkey 1)" "$(kilo_tref 1)" 'https://x.invalid/a' | kilo_secret_shape | wc -l )
+eq "secrets: only Kilo grant-shaped values pass the matcher filter" "2" "$(ks_shape)"
+# the bot's own kilo account store (file backend) is a credential source the scan must know
+ks_bot() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
+  mkdir -p "$HOME" "$AGENT_ROOT/kilo/data/kilo-uts" "$AGENT_ROOT/kilo/data/kilo"
+  local k1 r1 k2 r2 k3 r3 k4; k1=$(kilo_tkey 1); r1=$(kilo_tref 1); k2=$(kilo_tkey 2); r2=$(kilo_tref 2)
+  k3=$(kilo_tkey 3); r3=$(kilo_tref 3); k4=$(kilo_tkey 4)
+  active="$AGENT_ROOT/kilo/data/kilo-uts/production.active.cred"
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$active"
+  jq -n --arg k "$k3" --arg r "$r3" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/poison.cred"
+  jq -n --arg k "$k4" '{grant:{key:$k,refresh:"keanehatescoding"}}' > "$AGENT_ROOT/kilo/data/kilo/auth.json"
+  printf '%s\n%s\n%s\n' "$k2" "$r2" keanehatescoding > "$STATE/kilo-secret-history"
+  kilo_active_credential() { printf '%s\n' "$active"; }
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  printf '%s %s %s %s %s %s %s %s\n' "$(known_secrets | grep -cxF "$k1")" "$(known_secrets | grep -cxF "$r1")" \
+    "$(known_secrets | grep -cxF "$k2")" "$(known_secrets | grep -cxF "$r2")" \
+    "$(known_secrets | grep -c keanehatescoding)" "$(known_secrets | grep -cxF "$k3")" \
+    "$(known_secrets | grep -cxF "$r3")" "$(known_secrets | grep -cxF "$k4")"; rm -rf "$st" )
+eq "secrets: only validated history (not the writable selected Kilo record) is scanned" "0 0 1 1 0 0 0 0" "$(ks_bot)"
+# a token that kilo refreshed away after it appeared in output is still a known secret, after the
+# service confirms it; an unconfirmed/sandbox-written value never enters the permanent history
+ks_snap() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts"
+  local k1 r1 k2 r2; k1=$(kilo_tkey 1); r1=$(kilo_tref 1); k2=$(kilo_tkey 2); r2=$(kilo_tref 2)
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 0; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  kilo_secret_snapshot
+  jq -n --arg k "$k2" --arg r "$r2" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 1; }
+  kilo_secret_snapshot; local after_fail=$(grep -cF "$k2" "$STATE/kilo-secret-history")
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 0; }
+  kilo_secret_snapshot
+  printf 'calls=%s fail_added=%s old=%s new=%s\n' "$calls" "$after_fail" \
+    "$(grep -cxF "$k1" "$STATE/kilo-secret-history")$(grep -cxF "$r1" "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$k2" "$STATE/kilo-secret-history")$(grep -cxF "$r2" "$STATE/kilo-secret-history")"
+  kilo_secret_snapshot; rm -rf "$st" )
+eq "secrets: a refreshed-away kilo credential stays in the history only after service confirmation" "calls=1 fail_added=0 old=11 new=11" "$(ks_snap)"
+ks_poison() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  local k1 r1; k1=$(kilo_tkey 1); r1=$(kilo_tref 1)
+  printf '%s\n%s\n%s\n%s\n' "$k1" keanehatescoding "kilo_$(printf 'A%.0s' {1..20})" "$r1" > "$STATE/kilo-secret-history"
+  echo '{"grant":{"key":"keanehatescoding"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 0; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  kilo_secret_snapshot
+  printf 'calls=%s kept=%s poison=%s\n' "$calls" "$(wc -l < "$STATE/kilo-secret-history")" "$(grep -c keanehatescoding "$STATE/kilo-secret-history")"; rm -rf "$st" )
+eq "secrets: junk in the history is pruned and arbitrary sandbox strings are never validated or kept" "calls=0 kept=2 poison=0" "$(ks_poison)"
+# unselected store records are not provenance; only the active, service-verified credential is kept
+ks_store() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  local k1 r1 k2 r2; k1=$(kilo_tkey 1); r1=$(kilo_tref 1); k2=$(kilo_tkey 2); r2=$(kilo_tref 2)
+  active="$AGENT_ROOT/kilo/data/kilo-uts/production.active.cred"
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$active"
+  jq -n --arg k "$k2" --arg r "$r2" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/poison.cred"
+  echo '{"grant":{"key":"keanehatescoding"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/other.cred"
+  kilo_active_credential() { printf '%s\n' "$active"; }
+  calls=0; kilo_verify_grant() { calls=$((calls+1)); return 0; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  kilo_secret_snapshot
+  printf 'calls=%s kept=%s ok=%s extra=%s poison=%s live=%s\n' "$calls" "$(wc -l < "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$k1" "$STATE/kilo-secret-history")$(grep -cxF "$r1" "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$k2" "$STATE/kilo-secret-history")$(grep -cxF "$r2" "$STATE/kilo-secret-history")" \
+    "$(grep -c keanehatescoding "$STATE/kilo-secret-history")" "$(kilo_secret_values | wc -l)"; rm -rf "$st" )
+eq "secrets: only the active verified credential enters the history and live matcher" "calls=1 kept=2 ok=11 extra=00 poison=0 live=2" "$(ks_store)"
+# real kilo_verify_grant (not stubbed): exit 0 with empty or model-list output is not proof;
+# only a validated authenticated account profile confirms the grant
+kv_real() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE" "$st/bin"
+  local k r; k=$(kilo_tkey 1); r=$(kilo_tref 1)
+  printf '{"phase":"ok"}' > "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite"
+  jq -n --arg k "$k" --arg r "$r" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  cat > "$st/bin/kilo" <<'SH'
+#!/bin/sh
+mode=$(cat "${0%/*}/mode" 2>/dev/null)
+if [ "$1" = profile ]; then
+  case $mode in
+    ok)       printf '{"name":"Tester","email":"t@example.com","team":"Personal"}\n' ;;
+    empty)    ;;
+    models)   printf 'kilo/~anthropic/claude-fable-latest\n' ;;
+    bad)      printf '{"name":"","email":"not-an-email"}\n' ;;
+    rejected) echo 'Invalid Kilo account credential record' >&2; exit 1 ;;
+  esac
+  exit 0
+fi
+exit 1
+SH
+  chmod +x "$st/bin/kilo"; PATH=$st/bin:$PATH
+  run() { printf '%s\n' "$1" > "$st/bin/mode"; local rc=0; kilo_verify_grant "$AGENT_ROOT/kilo/data/kilo-uts/a.cred" || rc=$?; printf '%s=%s ' "$1" "$rc"; }
+  run ok; run empty; run models; run bad; run rejected
+  rm -rf "$st" )
+eq "secrets: grant verification requires the authenticated profile, not exit status or model text" \
+   "ok=0 empty=1 models=1 bad=1 rejected=1 " "$(kv_real)"
+# the snapshot uses that real verification: a rejected credential written by the sandbox stays out
+kvs_real() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE" "$st/bin"
+  local k r; k=$(kilo_tkey 1); r=$(kilo_tref 1)
+  printf '{"phase":"ok"}' > "$AGENT_ROOT/kilo/data/kilo-uts/production.keyring.sqlite"
+  jq -n --arg k "$k" --arg r "$r" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  cat > "$st/bin/kilo" <<'SH'
+#!/bin/sh
+mode=$(cat "${0%/*}/mode" 2>/dev/null)
+if [ "$1" = profile ]; then
+  case $mode in
+    ok)    printf '{"name":"Tester","email":"t@example.com","team":"Personal"}\n' ;;
+    models) printf 'kilo/~anthropic/claude-fable-latest\n' ;;
+    *)     ;;
+  esac
+  exit 0
+fi
+exit 1
+SH
+  chmod +x "$st/bin/kilo"; PATH=$st/bin:$PATH
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  printf 'models\n' > "$st/bin/mode"; kilo_secret_snapshot
+  bad=$([[ -f $STATE/kilo-secret-history ]] && wc -l < "$STATE/kilo-secret-history" || echo 0)
+  printf 'ok\n' > "$st/bin/mode"; kilo_secret_snapshot
+  printf 'rejected=%s accepted=%s ok=%s%s\n' "$bad" "$(wc -l < "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$k" "$STATE/kilo-secret-history")" "$(grep -cxF "$r" "$STATE/kilo-secret-history")"
+  rm -rf "$st" )
+eq "secrets: a rejected active credential never enters the history; a confirmed one does" "rejected=0 accepted=2 ok=11" "$(kvs_real)"
+# run-scoped pending values: an unverified credential observed before a run stays scanned after the
+# run refreshes it away, is not promoted until verified, and is dropped once no saved work can carry it
+ks_pending() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  local k1 r1 k2 r2 active verify=1 pre_catch pre_hist post_hist post_old post_new mode kept gone old_after
+  k1=$(kilo_tkey 1); r1=$(kilo_tref 1); k2=$(kilo_tkey 2); r2=$(kilo_tref 2)
+  active="$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$active"
+  kilo_active_credential() { echo "$active"; }
+  kilo_verify_grant() { return "$verify"; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
+  kilo_secret_snapshot observe
+  pre_catch=$(secret_in <<<"x $k1 y")
+  pre_hist=$([[ -f $STATE/kilo-secret-history ]] && wc -l < "$STATE/kilo-secret-history" || echo 0)
+  jq -n --arg k "$k2" --arg r "$r2" '{grant:{key:$k,refresh:$r}}' > "$active"
+  verify=0; kilo_secret_snapshot observe
+  post_hist=$(wc -l < "$STATE/kilo-secret-history")
+  post_old=$(known_secrets | grep -cxF "$k1"); post_new=$(known_secrets | grep -cxF "$k2")
+  mode=$(stat -c %a "$STATE/kilo-secret-pending")
+  mkdir -p "$STATE/unpushed"; echo '{}' > "$STATE/unpushed/x.json"
+  kilo_secret_pending_cleanup; kept=$([[ -f $STATE/kilo-secret-pending ]] && echo yes || echo no)
+  rm -f "$STATE/unpushed/x.json"; kilo_secret_pending_cleanup
+  gone=$([[ -f $STATE/kilo-secret-pending ]] && echo no || echo yes)
+  old_after=$(known_secrets | grep -cxF "$k1")
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$pre_catch" "$pre_hist" "$post_hist" "$post_old" "$post_new" "$mode" "$kept" "$gone" "$old_after"
+  rm -rf "$st" )
+eq "secrets: unverified run values stay pending and are scanned after a refresh" \
+   "one of your own tokens|0|2|1|1|600|yes|yes|0" "$(ks_pending)"
+# a snapshot outside a run only verifies/promotes: an unverified writable record does not create pending
+ks_unobserved() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  local k1 r1 active
+  k1=$(kilo_tkey 1); r1=$(kilo_tref 1)
+  active="$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  jq -n --arg k "$k1" --arg r "$r1" '{grant:{key:$k,refresh:$r}}' > "$active"
+  kilo_active_credential() { echo "$active"; }
+  kilo_verify_grant() { return 1; }
+  eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
+  kilo_secret_snapshot
+  printf '%s|%s\n' "$([[ -e $STATE/kilo-secret-pending ]] && echo pending || echo none)" "$(known_secrets | grep -cxF "$k1")"
+  rm -rf "$st" )
+eq "secrets: an unverified selected record does not block unrelated posts" "none|0" "$(ks_unobserved)"
+# a reset can move vibe's key out of its live home while a saved reply still depends on it
+ks_vibe() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
+  mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep.stale-1/.vibe" "$AGENT_ROOT/vibe/home/.vibe"
+  echo 'MISTRAL_API_KEY=VIBE-BACKUP-KEY-123' > "$AGENT_ROOT/vibe/.keep.stale-1/.vibe/.env"
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  known_secrets | grep -c VIBE-BACKUP-KEY-123; rm -rf "$st" )
+eq "secrets: a vibe key moved aside by a reset is still known" "1" "$(ks_vibe)"
+ks_vibe_extra() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home
+  mkdir -p "$HOME" "$AGENT_ROOT/vibe/.keep.stale-1/.vibe"
+  printf '%s\n' 'export MISTRAL_API_KEY="archived-key-123456"' 'NOTE=unrelated-literal-text' \
+    'MISTRAL_API_KEY=https://example.com/docs' > "$AGENT_ROOT/vibe/.keep.stale-1/.vibe/.env"
+  CLAUDE_TOKEN_FILE=$st/token; NTFY_TOPIC_FILE=$st/topic; NTFY_AUTH_FILE=$st/auth; gh() { :; }
+  eval "$(sed -n '/^known_secrets() {/,/^}/p' "$SRC")"
+  [[ $1 == sed ]] && command() { [[ "$*" == "-v python3" ]] && return 1; builtin command "$@"; }
+  known_secrets | tr '\n' ' '; rm -rf "$st" )
+eq "secrets: an archive contributes only the Mistral key" "archived-key-123456 " "$(ks_vibe_extra py)"
+eq "secrets: the same without python3" "archived-key-123456 " "$(ks_vibe_extra sed)"
+has "run_timed: the watcher closes the lock fds" '8>&- 9>&-' "$(sed -n '/^run_timed() {/,/^}/p' "$SRC")"
+has "kilo-login CLI wired" "kilo-login) # sign kilo in" "$(cat "$SRC")"
+# a new Mistral key must not be overwritten by a pending reset's restore
+mistral_order() ( n1=$(grep -n 'agent_reset_recover vibe' "$SRC" | cut -d: -f1); n2=$(grep -n 'MISTRAL_API_KEY=%s' "$SRC" | cut -d: -f1)
+  (( n1 < n2 )) && echo ordered || echo reversed )
+eq "cli: an interrupted reset is recovered before a new Mistral key is written" "ordered" "$(mistral_order)"
+has "kilo: credentials from a run are snapshotted too" 'kilo_secret_snapshot' "$(sed -n '/^free_step() {/,/^}/p' "$SRC")"
+has "learn: a learn run cannot write the real login markers" 'KILO_LOGIN_OK="$STATE/egress-learn/kilo-login-ok"' "$(sed -n '/^learn_hosts() {/,/^}/p' "$SRC")"
 has "PROTECTED_PATHS intact" 'PROTECTED_PATHS' "$(cat "$T/../config.sh")"
+
+# ---- PR 2 review fixes -------------------------------------------------------------------------
+r2_hist() ( W2=$(mktemp -d); AGENT_ROOT=$W2/a; STATE=$W2/s; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$AGENT_ROOT/kilo/data/kilo" "$STATE"
+  jq -n --arg k "$(kilo_tkey 1)" --arg r "$(kilo_tref 1)" '{grant:{key:$k,refresh:$r}}' > "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  echo '{"grant":{"key":"https://github.com/o/r","refresh":"/home/someone/project"}}' > "$AGENT_ROOT/kilo/data/kilo-uts/b.cred"
+  echo '{"key":"https://github.com/o/r","token":"/home/someone/project","refresh":"'"$(kilo_tkey 2)"'"}' > "$AGENT_ROOT/kilo/data/kilo/auth.json"
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  kilo_verify_grant() { return 0; }
+  kilo_secret_snapshot
+  printf 'lines=%s bad=%s auth=%s\n' "$(wc -l < "$STATE/kilo-secret-history")" \
+    "$(grep -cE 'https|/home|project' "$STATE/kilo-secret-history")" \
+    "$(grep -cxF "$(kilo_tkey 2)" "$STATE/kilo-secret-history")"; rm -rf "$W2" )
+eq "r2: URLs/paths and unproven auth.json values never enter the kilo secret history" "lines=2 bad=0 auth=0" "$(r2_hist)"
+r2_link() ( W2=$(mktemp -d); AGENT_ROOT=$W2/a; STATE=$W2/s; mkdir -p "$AGENT_ROOT/kilo/data/kilo-uts" "$STATE"
+  jq -n --arg k "$(kilo_tkey 1)" --arg r "$(kilo_tref 1)" '{grant:{key:$k,refresh:$r}}' > "$W2/outside"
+  ln -s "$W2/outside" "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"
+  kilo_active_credential() { echo "$AGENT_ROOT/kilo/data/kilo-uts/a.cred"; }
+  kilo_verify_grant() { return 0; }
+  kilo_secret_snapshot
+  printf 'snap=%s live=%s\n' "$(cat "$STATE/kilo-secret-history" 2>/dev/null)" "$(kilo_secret_values)"; rm -rf "$W2" )
+eq "r2: a symlinked kilo credential is not read" "snap= live=" "$(r2_link)"
+r2_limit() ( f=$(mktemp); echo '{"type":"error","error":{"status":429,"message":"Sign up for free"}}' > "$f"
+  printf '[%s][%s]' "$(free_limited "$f" kilo)" "$(free_limited "$f" opencode)"; rm -f "$f" )
+eq "r2: signed-out wording only skips the rate limit for kilo" "[][0]" "$(r2_limit)"
+r2_cfg() ( d=$(mktemp -d); CLAUDE_CFG_TMPFS=$d claude_cfg_base | grep -cx "$d"; CLAUDE_CFG_TMPFS=$d/missing claude_cfg_base; rm -rf "$d" )
+eq "r2: CLAUDE_CFG_TMPFS is the only candidate" "1" "$(r2_cfg)"
+r2_seed() ( d=$(mktemp -d); rm() { return 1; }; mkdir -p "$d/ld" "$d/lh"; learn_seed opencode "$d/rd" "$d/ld" "$d/rh" "$d/lh" && echo seeded || echo refused; command rm -rf "$d" )
+eq "r2: no seeding when the wipe fails" "refused" "$(r2_seed)"
+r2_clean() ( STATE=$(mktemp -d); mkdir -p "$STATE/egress-learn/state/kilo/data" "$STATE/egress-learn/kilo"
+  echo x > "$STATE/egress-learn/state/kilo/data/auth.json"; chmod 500 "$STATE/egress-learn/state/kilo/data"; : > "$STATE/egress-learn/kilo/tinyproxy.log"
+  learn_cleanup; printf '%s %s' "$([[ -e $STATE/egress-learn/state ]] && echo kept || echo gone)" "$([[ -f $STATE/egress-learn/kilo/tinyproxy.log ]] && echo log || echo nolog)"; rm -rf "$STATE" )
+eq "r2: learn cleanup drops login copies and keeps logs" "gone log" "$(r2_clean)"
+r2_alert() ( W2=$(mktemp -d); KILO_LOGIN_MARK=$W2/m; notify() { echo sent; }; AGENT_LEARN=1; kilo_note_signed_out; AGENT_LEARN=0; command rm -f "$W2/m"; kilo_note_signed_out; rm -rf "$W2" )
+eq "r2: a learn run does not use up the signed-out alert" "sent" "$(r2_alert)"
+r2_resume() ( st=$(mktemp -d); STATE=$st; AGENT_ROOT=$st/agents; HOME=$st/home; mkdir -p "$HOME" "$st/r"; git -C "$st/r" init -q
+  egress_start() { local dir=$1; mkdir -p "$dir"; : > "$dir/proxy.sock"; }
+  AGENT_LEARN=1 sandbox_for "$st/r" kilo >/dev/null || exit
+  echo session > "$st/egress-learn/state/kilo/data/session.json"
+  AGENT_LEARN=1 sandbox_for "$st/r" kilo >/dev/null || exit
+  cat "$st/egress-learn/state/kilo/data/session.json"; rm -rf "$st" )
+eq "r2: a learn follow-up keeps its session" "session" "$(r2_resume)"
+kilo_nudge_out() ( root=$(mktemp -d); STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; NOW=$EPOCHSECONDS
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; notify() { :; }; fail() { :; }
+  free_step() { local out=$3; cat >/dev/null
+    if [[ -z ${5:-} ]]; then printf '%s\n' '{"type":"tool","part":{"type":"tool","state":{"status":"completed"}}}' > "$out"; return 0
+    else : > "$KILO_LOGIN_MARK"; return 3; fi; }
+  free_result() { return 0; }; free_limited() { return 0; }
+  free_tools() { echo 1; }; free_session() { echo sid; }
+  echo p | run_free kilo:a "$root" '{}' fix-x >/dev/null 2>&1; rc=$?
+  printf '%s|%s|%s' "$rc" "$([[ -f $KILO_LOGIN_MARK ]] && echo marked || echo unmarked)" "$([[ -e $(cool_file kilo:a) ]] && echo cooled || echo nocool)"
+  rm -rf "$root" )
+eq "kilo: a sign-out confirmed by the follow-up turn returns 3, not a failed attempt" "3|marked|nocool" "$(kilo_nudge_out)"
+r3_seed() ( d=$(mktemp -d); mkdir -p "$d/rd/keyrings" "$d/rh"; echo key > "$d/rd/keyrings/production.key"
+  cp() { return 1; }; learn_seed agy "$d/rd" "$d/ld" "$d/rh" "$d/lh" && echo seeded || echo refused; command rm -rf "$d" )
+eq "r3: a failed login copy refuses seeding" "refused" "$(r3_seed)"
+r3_status() ( local k; k=$(mktemp); KILO_LOGIN_MARK=$k; FREE_AGENTS=(kilo:x)
+  apply_free_ranking() { :; }; load_prs() { echo '[]'; }; refresh_repos() { :; }; night_report() { :; }
+  show_status 2>/dev/null | grep -F 'Free agent kilo:x:'; rm -f "$k" )
+eq "r3: status reports a benched kilo login as signed out" \
+  "Free agent kilo:x: signed out (run ./autopilot.sh kilo-login)" "$(r3_status)"
+r3_pid() ( st=$(mktemp -d); STATE=$st; mkdir -p "$STATE/egress-learn/kilo"
+  sleep 30 & local sp=$!
+  echo "$sp" > "$STATE/egress-learn/kilo/socat.pid"
+  learn_proxy_stop
+  local alive; if kill -0 "$sp" 2>/dev/null; then alive=alive; else alive=dead; fi
+  kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+  echo "$alive $([[ -e $STATE/egress-learn/kilo/socat.pid ]] && echo kept || echo removed)"
+  rm -rf "$st" )
+eq "r3: learn cleanup does not signal a reused PID and removes its pid file" "alive removed" "$(r3_pid)"
+r3_cool() ( STATE=$(mktemp -d); mkdir -p "$STATE/agentcool"; AGENT_LEARN=1; p=$(cool_file kilo:m); AGENT_LEARN=0
+  echo "${p#$STATE/}"; rm -rf "$STATE" )
+eq "r3: learn cooldowns go to scratch state" "egress-learn/state/agentcool/kilo_m" "$(r3_cool)"
+r3_clean() ( d=$(mktemp -d); mkdir -p "$d/sub"; echo x > "$d/sub/f"; chmod 500 "$d/sub" "$d"
+  CLAUDE_CFG_RUNS=("$d"); cleanup_claude_cfg; printf '%s %s' "$([[ -e $d ]] && echo kept || echo gone)" "${#CLAUDE_CFG_RUNS[@]}"
+  command rm -rf "$d" )
+eq "r3: Claude config cleanup removes unwritable dirs" "gone 0" "$(r3_clean)"
+r3_clean_keep() ( d=$(mktemp -d); CLAUDE_CFG_RUNS=("$d"); rm() { return 1; }
+  cleanup_claude_cfg; printf '%s %s' "$([[ -e $d ]] && echo kept || echo gone)" "${#CLAUDE_CFG_RUNS[@]}"
+  command rm -rf "$d" )
+eq "r3: Claude config cleanup keeps a path it could not remove" "kept 1" "$(r3_clean_keep)"
+r4_migrate_recover() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$STATE/agents
+  mkdir -p "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home" "$AGENT_ROOT/vibe/cache"
+  echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo wiped > "$AGENT_ROOT/vibe/.keep/.phase"
+  migrate_agents >/dev/null; cat "$AGENT_ROOT/vibe/home/.vibe/.env"; rm -rf "$st" )
+eq "r4: migrate-agents recovers a pending agent reset before moving" "KEY" "$(r4_migrate_recover)"
+r5_keep_regen() ( st=$(mktemp -d); STATE=$st/state; AGENT_ROOT=$STATE/agents
+  mkdir -p "$AGENT_ROOT/vibe/.keep/.vibe" "$AGENT_ROOT/vibe/home/.vibe" "$AGENT_ROOT/vibe/cache"
+  echo KEY > "$AGENT_ROOT/vibe/.keep/.vibe/.env"; echo OLD > "$AGENT_ROOT/vibe/.keep/.vibe/config.toml"
+  echo wiped > "$AGENT_ROOT/vibe/.keep/.phase"; echo NEW > "$AGENT_ROOT/vibe/home/.vibe/config.toml"
+  agent_dirs vibe; agent_reset_recover vibe
+  printf '%s|%s|%s' "$(cat "$AGENT_ROOT/vibe/home/.vibe/.env")" "$(cat "$AGENT_ROOT/vibe/home/.vibe/config.toml")" "$([[ -e $AGENT_ROOT/vibe/.keep ]] && echo kept || echo gone)"
+  rm -rf "$st" )
+eq "r5: wiped recovery restores missing kept files without overwriting regenerated ones" "KEY|NEW|gone" "$(r5_keep_regen)"
+r6_cfg_subshell() ( st=$(mktemp -d); mkdir -p "$st/shm" "$st/template"
+  CLAUDE_CFG_TMPFS=$st/shm CLAUDE_CFG_TEMPLATE=$st/template
+  echo seed > "$CLAUDE_CFG_TEMPLATE/.claude.json"
+  p=$( cfg=$(claude_cfg_copy) || exit; CLAUDE_CFG_RUNS+=("$cfg"); printf '%s' "$cfg" )
+  before=$([[ -d $p ]] && echo kept || echo gone)
+  cleanup_claude_cfg
+  after=$([[ -e $p ]] && echo kept || echo gone)
+  printf '%s %s %s' "$before" "$after" "${#CLAUDE_CFG_RUNS[@]}"
+  rm -rf "$st" )
+eq "r6: parent cleanup removes a copy registered only in a subshell" "kept gone 0" "$(r6_cfg_subshell)"
+r6_seed_find() ( d=$(mktemp -d); mkdir -p "$d/rd/kilo-uts" "$d/ld" "$d/lh"; echo key > "$d/rd/kilo-uts/a"
+  find() { return 1; }
+  learn_seed kilo "$d/rd" "$d/ld" "$d/rh" "$d/lh" && echo seeded || echo refused
+  command rm -rf "$d" )
+eq "r6: a failed login directory enumeration refuses seeding" "refused" "$(r6_seed_find)"
+r6_seed_absent() ( d=$(mktemp -d); mkdir -p "$d/rd" "$d/ld" "$d/lh"
+  learn_seed kilo "$d/rd" "$d/ld" "$d/rh" "$d/lh"; echo $?
+  command rm -rf "$d" )
+eq "r6: absent optional login sources still allow seeding" "0" "$(r6_seed_absent)"
+r6_hosts_err() ( st=$(mktemp -d); STATE=$st; AGENT_PROXY_SOCK=sentinel
+  agent_hosts() { return 1; }
+  egress_start() { echo started; }
+  rc=0; agent_proxy_start opencode 0 || rc=$?
+  echo "$rc $AGENT_PROXY_SOCK"
+  rm -rf "$st" )
+eq "r6: an allowlist error refuses to start the proxy" "1 sentinel" "$(r6_hosts_err)"
+r6_hosts_blank() ( st=$(mktemp -d); STATE=$st
+  agent_hosts() { printf '\n\n'; }
+  egress_start() { echo "$#"; }
+  agent_proxy_start opencode 0; echo $?
+  rm -rf "$st" )
+eq "r6: blank allowlist lines are skipped and start a deny-all proxy" $'2\n0' "$(r6_hosts_blank)"
+r6_egress_pid_reuse() ( st=$(mktemp -d); STATE=$st; LOG=$st/log; mkdir -p "$st/egress/opencode"
+  local t s; command sleep 30 & t=$!; command sleep 30 & s=$!
+  echo "$t" > "$st/egress/opencode/tinyproxy.pid"; echo "$s" > "$st/egress/opencode/socat.pid"
+  tinyproxy() { :; }; socat() { :; }; sleep() { :; }
+  egress_start "$st/egress/opencode" $(( 20000 + RANDOM % 5000 )) '^x$' >/dev/null 2>&1 || true
+  local a=dead b=dead
+  kill -0 "$t" 2>/dev/null && a=alive
+  kill -0 "$s" 2>/dev/null && b=alive
+  kill "$t" "$s" 2>/dev/null; wait "$t" "$s" 2>/dev/null
+  echo "$a $b"; rm -rf "$st" )
+eq "r6: egress restart does not signal PIDs reused from its pid files" "alive alive" "$(r6_egress_pid_reuse)"
+
+has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg;" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
