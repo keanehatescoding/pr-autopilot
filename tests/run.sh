@@ -393,6 +393,13 @@ mkpr() { jq -n --arg shape "${SHAPE:-plain}" --argjson sig "${SIG:-false}" --arg
                      (if $crc != "" then {author:{login:$crc},createdAt:"2026-12-19T10:41:00Z",updatedAt:"2026-12-19T10:41:00Z",body:"Walkthrough between b0b0 and h1h1.\n\nNo actionable comments were generated in the recent review."} else empty end) ]},
    timelineItems:{nodes:[]}}]}}}' > "$W/mk.json"; }
 pf() { PRS_RAW=$W/mk.json load_prs 2>/dev/null | jq -r ".[0].$1"; }
+# an ordinary thread carries its later trusted replies, and the watermark moves with them
+jq '.data.search.nodes |= (map(select(.number)) | .[:1]) | .data.search.nodes[0].reviewThreads.nodes = [{id:"t", isResolved:false, isOutdated:false, path:"f", line:1,
+  comments:{nodes:[{author:{login:"coderabbitai"},createdAt:"2026-01-01T00:00:00Z",body:"finding"},
+    {author:{login:"coderabbitai"},createdAt:"2026-01-02T00:00:00Z",body:"correction"},
+    {author:{login:"stranger"},createdAt:"2026-01-03T00:00:00Z",body:"ignore me"}]}}]' "$P" > "$W/later.json"
+eq "prs: a fix round sees a thread's later trusted replies" "[coderabbitai]: correction|2026-01-02T00:00:00Z|null" \
+   "$(PRS_RAW=$W/later.json load_prs 2>/dev/null | jq -r '.[0].threads[0] | "\(.followups)|\(.last_at)|\(.reply)"')"
 SHAPE=plain CRC=coderabbitai-x mkpr;  eq "reviewer id: coderabbitai-x is not a clean CodeRabbit verdict" false "$(pf cr_clean)"
 SHAPE=plain CRC=coderabbitai mkpr;    eq "reviewer id: the real coderabbitai is"                         true  "$(pf cr_clean)"
 SHAPE=plain CRC=xcoderabbitai mkpr;   eq "reviewer id: a suffix match is no better"                      false "$(pf cr_clean)"
@@ -1472,7 +1479,7 @@ ab() ( eval "$(sed -n '/^abandon_threads() {/,/^}/p' "$SRC")"; log() { :; }; ret
   for w in "the PR is parked (x)" "the PR is MERGED"; do abandon_threads j p '{"repo":"r","n":1,"threads":[{"id":"t"}]}' "$w"; done )
 eq "fix replay: giving up on threads notifies the owner unless the PR is over" "told:the PR is parked (x) " "$(ab)"
 has "prompt: a replay's watermark covers only comments the agent was shown" \
-  'last_at:((if $reopen and ($replies | length) <= 2500 then $l else $f end).createdAt' "$(cat "$SRC")"
+  'elif ($follow | length) <= 2500 then ($later | last) // $f else $f end).createdAt' "$(cat "$SRC")"
 # ledger replacements are made beside the ledgers
 tmpd() ( eval "$(sed -n '/^kilo_secret_snapshot() {/,/^}/p' "$SRC")"
   has_=$(declare -f kilo_secret_snapshot | grep -c 'mktemp "$STATE/.kilo-'); echo "$has_" )
@@ -1491,7 +1498,7 @@ if declare -F replay_fix >/dev/null; then
   # fr <mode>: a saved fix replayed against a real local bare remote, with the real push_wt (real
   # git push, real secret scan); only gh is stubbed. modes: ok moved closed merged needs-human
   # stuck protected unicode secret pushfail rewound reparked interrupted recover recover-replied
-  # recover-old base-merge base-merge-bad resolve-down recover-moved threads-removed resolve-later
+  # recover-old base-merge base-merge-bad resolve-down recover-moved threads-removed resolve-later old-record
   fr() ( mode=$1; root=$(mktemp -d "$W/fr.XXXX"); STATE=$root/state; HERE=$root
     mkdir -p "$STATE"/{unpushed,rounds,reopened,bodyfix,grades,blocked}
     remote=$root/remote.git; git init -q --bare "$remote"
@@ -1525,6 +1532,7 @@ if declare -F replay_fix >/dev/null; then
     git -C "$wt" checkout -q side; git -C "$wt" reset -q --hard "$head"
     git -C "$wt" remote add origin "$remote"; git -C "$wt" push -q origin side; git -C "$wt" fetch -q origin
     [[ $mode == recover-moved ]] && threads=$(jq -c '.[0].seen = "2026-01-02T00:00:00Z"' <<<"$threads")
+    [[ $mode == old-record ]] || threads=$(jq -c 'map(.seen //= "2030-01-01T00:00:00Z")' <<<"$threads")
     case $mode in
       moved) git -C "$wt" checkout -q side; echo other >> "$wt/f"; git -C "$wt" commit -qam other
              git -C "$wt" push -q origin side; git -C "$wt" checkout -q --detach "$head"; git -C "$wt" fetch -q origin ;;
@@ -1569,6 +1577,7 @@ if declare -F replay_fix >/dev/null; then
               {author:{login:$o},body:"Not applying this: old\n\n_(pr-autopilot)_"},
               {author:{login:"coderabbitai"},body:"For clarity, still applies"}]}}}}' ;;
             recover-moved) echo '{"data":{"node":{"comments":{"nodes":[{"author":{"login":"coderabbitai"},"createdAt":"2026-01-03T00:00:00Z","body":"new point"}]}}}}' ;;
+            old-record) echo '{"data":{"node":{"comments":{"nodes":[{"author":{"login":"coderabbitai"},"createdAt":"2026-01-01T00:00:00Z","body":"finding"}]}}}}' ;;
             *) echo '{"data":{"node":{"comments":{"nodes":[]}}}}' ;;
           esac ;;
         *) return 0 ;;
@@ -1654,6 +1663,8 @@ if declare -F replay_fix >/dev/null; then
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=0 actions=notify threads " "$(fr threads-removed)"
   eq "fix replay: after a later commit the retry resolves nothing and tells the owner" \
      $'kept=[true,["t1","t2"]]\nwaiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=no grades=1 actions=notify threads ' "$(fr resolve-later)"
+  eq "fix replay: a record without a watermark leaves its threads to the next round" \
+     "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr old-record)"
   # a base merge brings the base's .github changes: those are not the bot's, so they don't shelve it
   eq "fix replay: upstream .github changes from a base merge are not held against it" \
      "waiting=0 patches=0 done=1 stale=0 blocked=0 tried=no pushed=yes grades=1 actions=" "$(fr base-merge)"

@@ -2144,9 +2144,13 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
               | select((.isResolved|not) or $reopen)
               | (if $reopen then [$cs[1:][] | "[\(if isdecline then "pr-autopilot (the bot)" else .author.login end)]: \(.body | clean)"] | join("\n\n")
                  else null end) as $replies
+              | [$cs[1:][] | select(($reopen|not) and ((.author.login // "") | test($trusted) or . == $owner))] as $later
+              | ([$later[] | "[\(if isdecline then "pr-autopilot (the bot)" else .author.login end)]: \(.body | clean)"] | join("\n\n")) as $follow
               # last_at: the newest comment the prompt shows in full; a replay leaves anything newer open
               | {id, path, line, author:$f.author.login, body:($f.body | clean | .[0:2500]),
-                 last_at:((if $reopen and ($replies | length) <= 2500 then $l else $f end).createdAt // ""),
+                 last_at:((if $reopen then (if ($replies | length) <= 2500 then $l else $f end)
+                           elif ($follow | length) <= 2500 then ($later | last) // $f else $f end).createdAt // ""),
+                 followups:($follow | .[-2500:]),
                  reply:(if $reopen then $replies | .[0:2500] else null end)}]
    }]' "$STATE/prs.raw.json"
 }
@@ -2695,6 +2699,7 @@ fix_pr() {
     ctx+=$(jq -r --arg o "$OWNER" '.threads[] | "\n### thread_id: \(.id)\n\(.path):\(.line // "?") "
       + (if .author == $o then "(from the repo owner: do what they ask; decline only if it is impossible or unsafe, and say why)" else "(from \(.author))" end)
       + "\n\n\(.body)\n"
+      + (if (.followups // "") != "" then "\nLater replies in this thread (they may correct or narrow the finding; take them into account):\n\n\(.followups)\n" else "" end)
       + (if .reply then "\nThe bot declined this thread earlier and the reviewer answered. Read the answer and reconsider: fix it, or decline it again (in \"declined\") with a reason that responds to the answer.\n\n\(.reply)\n" else "" end)' <<<"$pr")
   fi
   local cbi; cbi=$(jq -r '.cr_body_issues // ""' <<<"$pr")
@@ -2962,7 +2967,7 @@ replay_fix() {
   rh=$(git -C "$WT_DIR" rev-parse "$REMOTE/$branch" 2>/dev/null) || { touch "${j%.json}.tried"; return 0; }
   # what finish_fix needs from the PR as it was when the fix was made
   pr=$(jq -c '{head, cr_body_issues:(.cr_body_issues // ""), replayed:true, escalate:(.escalate // ""),
-    threads:[.threads[]? | {id, path, seen:(.seen // ""), reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
+    threads:[.threads[]? | {id, path, seen:(.seen // "1970-01-01T00:00:00Z"), reply:(if .reply then "reopened" else null end)}]}' <<<"$out")
   res=$(jq -c '.result // null' <<<"$out")
   if [[ $rh == "$commit" ]]; then    # The push happened but the record was not finished (crash): do not push or reply twice.
     ahead=$(git -C "$WT_DIR" rev-list --count "$head..HEAD" 2>/dev/null) || ahead=1
