@@ -1511,6 +1511,17 @@ lp() ( eval "$(sed -n '/^kilo_login_probe() {/,/^}/p' "$SRC")"; SANDBOX=(x) EGRE
     code=${c%%|*} say=${c#*|}; kilo_login_probe; printf '%s ' $?
   done )
 eq "kilo: the login probe checks the managed account" "0 1 2 " "$(lp)"
+# what the login probe leaves in the store is recorded before the model can replace it
+fs() ( d=$(mktemp -d); SNAP_RC=252 SLEPT_RC=250 KILO_LOGIN_MARK=$d/m KILO_LOGIN_OK=$d/k
+  eval "$(sed -n '/^free_step() {/,/^}/p' "$SRC")"
+  free_cmd() { FREE_CMD=(x); }; sandbox_for() { SANDBOX=() EGRESS_RUN=(); }; log() { :; }; write_atomic() { :; }
+  kilo_login_probe() { printf 'probe ' >> "$d/acts"; return 0; }; run_timed() { printf 'model ' >> "$d/acts"; }
+  kilo_secret_snapshot() { printf 'snap ' >> "$d/acts"; [[ ! -e $d/bad ]]; }
+  free_step kilo:x "$d" "$d/o.jsonl" 1m </dev/null; printf '%s ' $?; cat "$d/acts"
+  : > "$d/acts"; touch "$d/bad"; free_step kilo:x "$d" "$d/o.jsonl" 1m </dev/null; printf '| %s ' $?; cat "$d/acts"; command rm -rf "$d" )
+eq "secrets: the login probe's credential is recorded before the model runs" "0 probe snap model snap | 252 probe snap snap " "$(fs)"
+has "learn: a pending reset is recovered before the login is copied" 'agent_reset_recover "$ag" || return 1' \
+  "$(sed -n '/^sandbox_for() {/,/learn_seed/p' "$SRC")"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then

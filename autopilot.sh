@@ -1137,6 +1137,7 @@ sandbox_for() { # <dir> <agent|none> [mode]: mode "" = an agent (the agent proxy
       # once per learn run: the follow-up turn resumes a session kept in this data dir. The marker
       # is outside every sandbox, and nothing is copied in again once it exists.
       if [[ ! -e $STATE/egress-learn/seeded/$ag ]]; then
+        agent_reset_recover "$ag" || return 1   # a pending reset can hold the only copy of the login
         learn_seed "$ag" "$ADATA" "$data" "$AHOME" "$home" || return 1
         mkdir -p "$STATE/egress-learn/seeded" && : > "$STATE/egress-learn/seeded/$ag" || return 1
       fi
@@ -1377,6 +1378,8 @@ free_step() {
   { if [[ $agent == agy ]]; then jq -Rsc '{event: "user", message: {content: .}}'; else cat; fi; } | { sandbox_for "$2" "$agent" || { rc=$?; fail "sandbox setup failed for $out"; exit $(( rc == SNAP_RC ? rc : 1 )); }
     if [[ $agent == kilo ]]; then   # a login is not a model failure: probe first, bench instead of cooling
       local pr; kilo_login_probe; pr=$?
+      # the probe can write the live store too: record it before a model run can replace it
+      kilo_secret_snapshot observe || { log "  couldn't record kilo's credentials; not starting it"; exit "$SNAP_RC"; }
       # a caller that must know what THIS run's probe saw (selftest) names a result file
       if [[ -n ${KILO_PROBE_RUN:-} ]]; then case $pr in 0) echo ok ;; 1) echo signed-out ;; *) echo unknown ;; esac > "$KILO_PROBE_RUN"; fi
       if (( pr == 1 )); then kilo_note_signed_out; log "  kilo is signed out in its sandbox; benching its lane"; exit 3; fi
