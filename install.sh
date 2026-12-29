@@ -15,8 +15,9 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); cd "$HERE"
 SVC=${PR_AUTOPILOT_SERVICE:-pr-autopilot.service}
 die() { echo "install: $*" >&2; exit 1; }
 tmpmsg= config_bak= swapping= staging=
-# A rollback replaces two files, and no single rename covers both: it holds PAUSE (which every version
-# obeys) until they match a commit again, so even a killed rollback can't start agents on a mixed pair.
+# A rollback replaces two files, and no single rename covers both: it holds PAUSE until they match a
+# commit again. Older executables don't check PAUSE before model discovery (doctor, models), so after a
+# killed rollback they can still start an agy sandbox until the rollback is run again.
 PAUSE_MARK="install.sh: rollback unfinished"
 unpause_if_consistent() {
   [[ -f PAUSE && $(head -n 1 PAUSE) == "$PAUSE_MARK"* ]] && git diff --quiet HEAD -- autopilot.sh config.sh && rm -f PAUSE

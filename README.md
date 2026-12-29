@@ -146,8 +146,9 @@ commit (or is interrupted while replacing the files), inspect both `autopilot.sh
 `state/autopilot.sh.bakN`) and `config.sh` (compare with `HEAD`; a rollback also backs up the pre-rollback
 config as `state/config.sh.bakN`), restore both to one consistent pre-install state, and only then restart
 the timer. If `config.sh` had staged changes that belong to a retry, preserve them before restoring or
-unstaging: `git diff --cached -- config.sh > state/config.staged.patch`; after restoring, reapply them with
-`git apply --index state/config.staged.patch`. A rollback that is interrupted
+unstaging: `git diff --cached -- config.sh > state/config.staged.patch`; leave the patch unapplied while the old
+executable is installed (it may not understand the new settings), and reapply it with
+`git apply --index state/config.staged.patch` only when you retry, after stopping the timer again. A rollback that is interrupted
 also leaves a `PAUSE` file behind: running the same rollback again finishes it and removes the file; if you
 restore the pair by hand instead, remove `PAUSE` yourself. If it fails after the commit
 (for example while creating the fixN tag), the new executable and config are already installed as a pair:

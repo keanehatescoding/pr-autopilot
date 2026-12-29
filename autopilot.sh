@@ -531,6 +531,8 @@ budget_ok() {
 # rc = the command's, 124 on timeout, or 250 if it was stopped after a suspend.
 # If RUN_WATCH names a command, it is also run every 15s; when it succeeds the run is stopped (rc 251).
 SLEPT_RC=250 STUCK_RC=251 SNAP_RC=252   # SNAP: kilo's credential could not be recorded
+# whole seconds, or with s/m/h: fix_more_window adds it up, so anything else falls back to the default
+[[ ${KILO_VERIFY_TIMEOUT:-45} =~ ^[1-9][0-9]*[smh]?$ ]] || KILO_VERIFY_TIMEOUT=45
 run_timed() {
   local limit=$1 pid w rc; shift
   timeout -k 15s "$limit" "$@" <&0 & pid=$!   # <&0: a background job would otherwise get /dev/null as stdin
@@ -3231,7 +3233,7 @@ EOF
 fix_more_window() {
   local w=$(( ${FIX_MORE_WITHIN:-15} * 60 )) probes=0 verifies=0 a
   for a in "${FREE_AGENTS[@]}"; do
-    [[ ${a%%:*} == kilo ]] && { probes=120; verifies=$(( 4 * ${KILO_VERIFY_TIMEOUT:-45} )); break; }
+    [[ ${a%%:*} == kilo ]] && { probes=120; verifies=$(( 4 * $(dur_secs "${KILO_VERIFY_TIMEOUT:-45}") )); break; }
   done
   local cap=$(( 3900 - 600 - probes - verifies - $(dur_secs "$FREE_TIMEOUT") - $(dur_secs "$FREE_NUDGE_TIMEOUT") ))
   echo $(( w < cap ? w : cap ))

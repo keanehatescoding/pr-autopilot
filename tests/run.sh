@@ -131,6 +131,7 @@ eq  "multi-fix window, defaults (no kilo)" 900 "$(FREE_AGENTS=(opencode:x); FIX_
 eq  "multi-fix window, 45m runs (no kilo)" 300 "$(FREE_AGENTS=(opencode:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
 eq  "multi-fix window, kilo probes and verification waits reserved" 0 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
 eq  "multi-fix window, custom kilo verification timeout reserved" 100 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m KILO_VERIFY_TIMEOUT=20 fix_more_window)"
+eq  "multi-fix window, verification timeout with a unit" 100 "$(FREE_AGENTS=(kilo:x); FIX_MORE_WITHIN=15 FREE_TIMEOUT=45m FREE_NUDGE_TIMEOUT=5m KILO_VERIFY_TIMEOUT=20s fix_more_window)"
 ok  "multi-fix window, 55m runs: none" test "$(FIX_MORE_WITHIN=15 FREE_TIMEOUT=55m FREE_NUDGE_TIMEOUT=5m fix_more_window)" -lt 0
 eq  "multi-fix window, off"            0 "$(FIX_MORE_WITHIN=0 FREE_TIMEOUT=30m FREE_NUDGE_TIMEOUT=5m fix_more_window)"
 
