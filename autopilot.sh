@@ -1315,11 +1315,11 @@ free_signed_out() { # <out.jsonl>: the provider said "sign up"/"not signed in": 
   $GREP -qiE 'run .?kilo auth login' "${1%.jsonl}.err" 2>/dev/null
 }
 kilo_login_probe() { # inside a kilo sandbox: 0 signed in, 1 signed out, 2 couldn't tell
-  local out n
-  out=$(timeout 60 "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" kilo auth list 2>/dev/null) || return 2
-  n=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$out" | sed -nE 's/.*[^0-9]([0-9]+) credentials?.*/\1/p' | head -1)
-  [[ -n $n ]] || return 2
-  (( n > 0 ))
+  local out
+  # not `auth list`: it counts provider keys too. Only the profile needs the managed account.
+  out=$(timeout 60 "${SANDBOX[@]}" -- "${EGRESS_RUN[@]}" kilo profile --json 2>&1) && return 0
+  [[ $out == *"Not signed in to Kilo"* ]] && return 1
+  return 2
 }
 kilo_note_signed_out() { # notify once, then bench the lane until a probe passes
   [[ $AGENT_LEARN == 1 || -f $KILO_LOGIN_MARK ]] || notify normal "pr-autopilot: kilo signed out" \

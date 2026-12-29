@@ -1504,6 +1504,13 @@ eq "secrets: a ledger that can't be copied is left as it was" "1 old p 1 old p "
 pc() ( d=$(mktemp -d); STATE=$d DRY_RUN=1; touch "$d/kilo-secret-pending"
   eval "$(sed -n '/^kilo_secret_pending_cleanup() {/,/^}/p' "$SRC")"; kilo_secret_pending_cleanup; ls "$d"; rm -rf "$d" )
 eq "secrets: a dry run keeps the pending credentials" "kilo-secret-pending" "$(pc)"
+# only the managed account counts as signed in; anything unclear stays unknown
+lp() ( eval "$(sed -n '/^kilo_login_probe() {/,/^}/p' "$SRC")"; SANDBOX=(x) EGRESS_RUN=(y)
+  timeout() { [[ "$*" == *"kilo profile --json" ]] || { echo '1 credentials'; return 0; }; echo "$say" >&2; return "$code"; }
+  for c in '0|{}' '1|Error: Not signed in to Kilo. Run kilo account login' '1|network unreachable'; do
+    code=${c%%|*} say=${c#*|}; kilo_login_probe; printf '%s ' $?
+  done )
+eq "kilo: the login probe checks the managed account" "0 1 2 " "$(lp)"
 has "cli: migrate-agents takes the lock first" 'lock_cli; migrate_agents' "$(grep -E '^ +migrate-agents\)' "$SRC")"
 # ---- item5: a stranded fix push is finished (or shelved), never rerun -------------------------
 if declare -F replay_fix >/dev/null; then
