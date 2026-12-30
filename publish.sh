@@ -64,21 +64,31 @@ main=refs/remotes/$REMOTE/main
 git fetch -q --prune --no-tags "$REMOTE" "+refs/heads/main:$main" "+refs/heads/publish-*:refs/remotes/$REMOTE/publish-*" ||
   { echo "publish: couldn't fetch $REMOTE; nothing published"; exit 1; }
 tree=$(git rev-parse 'HEAD^{tree}')
-if [[ $(git rev-parse "$main^{tree}") == "$tree" ]]; then
-  git update-ref refs/heads/public "$main"
-  echo "publish: GitHub's main already has this code"; exit 0
-fi
 # gh would otherwise pick a repo itself when there is another GitHub remote
 [[ $(git remote get-url "$REMOTE") =~ ([^/:]+/[^/:]+)$ ]] || { echo "publish: no OWNER/REPO in the URL of $REMOTE"; exit 1; }
 repo=${BASH_REMATCH[1]%.git}
 ver=$(git describe --tags --abbrev=0 2>/dev/null || git rev-parse --short HEAD)
-# this version's open PR, if any; one from a fork can use the same branch name and is not ours
-pr=$(gh pr list --repo "$repo" --base main --state open --limit 200 --json url,headRefName,isCrossRepository |
-  jq -r --arg b "publish-$ver" '[.[] | select((.isCrossRepository | not) and (.headRefName | . == $b or
-    (startswith($b + "-") and (.[($b | length) + 1:] | test("^[0-9]+$")))))][0] // empty | "\(.headRefName) \(.url)"') ||
+# the version of the newest snapshot in $1 that isn't in GitHub's main; empty if there is none
+snapver() { git log --first-parent --format=%s "$1" "^$main" | awk '!v && /^pr-autopilot [^ ]+$/ { v = $2 } END { print v }'; }
+# This version's open PR, if any. One from a fork can use the same branch name and is not ours, and
+# publish-fix2-2 can be the second branch of fix2 or the first of fix2-2: its snapshot tells.
+prs=$(gh pr list --repo "$repo" --base main --state open --limit 1000000 --json url,headRefName,isCrossRepository |
+  jq -r --arg b "publish-$ver" '.[] | select((.isCrossRepository | not) and (.headRefName | . == $b or
+    (startswith($b + "-") and (.[($b | length) + 1:] | test("^[0-9]+$"))))) | "\(.headRefName) \(.url)"') ||
   { echo "publish: couldn't list the PRs of $repo; nothing published"; exit 1; }
-branch=${pr%% *} url=${pr#* } head=
-[[ -z $pr ]] || head=$(git rev-parse "refs/remotes/$REMOTE/$branch")
+branch= url= head=
+while read -r b u; do
+  [[ -n $b ]] || continue
+  h=$(git rev-parse -q --verify "refs/remotes/$REMOTE/$b") || { echo "publish: $b has a PR but wasn't fetched; run this again"; exit 1; }
+  v=$(snapver "$h")
+  [[ -z $v || $v == "$ver" ]] || continue
+  branch=$b url=$u head=$h; break
+done <<<"$prs"
+same=; [[ $(git rev-parse "$main^{tree}") != "$tree" ]] || same=1
+if [[ -n $same && -z $head ]]; then
+  git update-ref refs/heads/public "$main"
+  echo "publish: GitHub's main already has this code"; exit 0
+fi
 # A snapshot replaces every file, so changes made on GitHub and never brought here would be undone.
 # Known here: what the last snapshot already contains, its files, and files committed here since then.
 # Files from before it don't count: on GitHub they are a revert. Nor do those of a merged local topic.
@@ -117,12 +127,16 @@ parents=("$(git rev-parse "$main")")
 if [[ -n $head ]]; then
   if git merge-base --is-ancestor "$main" "$head"; then parents=("$head"); else parents=("$head" "${parents[0]}"); fi
 elif [[ -n $old ]] && git merge-base --is-ancestor "$main" "$old"; then parents=("$old"); fi
-if (( ${#parents[@]} == 1 )) && [[ $(git rev-parse "${parents[0]}^{tree}") == "$tree" ]]; then c=${parents[0]}
+if (( ${#parents[@]} == 1 )) && [[ $(git rev-parse "${parents[0]}^{tree}") == "$tree" ]] &&
+   [[ -n $head || $(snapver "${parents[0]}") == "$ver" ]]; then c=${parents[0]}
 else c=$(git commit-tree "$tree" $(printf -- '-p %s ' "${parents[@]}") -m "pr-autopilot $ver"); fi
-if [[ -z $head ]]; then   # a branch left from a squash-merged or closed PR can't take this commit: use the next name
+if [[ -z $head ]]; then   # a branch left from a squash-merged or closed PR can't take this commit, and one of another version isn't ours: use the next name
   branch=publish-$ver n=1
-  while git rev-parse -q --verify "refs/remotes/$REMOTE/$branch" >/dev/null &&
-        ! git merge-base --is-ancestor "refs/remotes/$REMOTE/$branch" "$c"; do branch=publish-$ver-$((++n)); done
+  while h=$(git rev-parse -q --verify "refs/remotes/$REMOTE/$branch"); do
+    v=$(snapver "$h")
+    [[ -z $v || $v == "$ver" ]] && git merge-base --is-ancestor "$h" "$c" && break
+    branch=publish-$ver-$((++n))
+  done
 fi
 git update-ref refs/heads/public "$c"
 
@@ -139,4 +153,5 @@ echo "publish: pushed snapshot $(git rev-parse --short "$c") to $branch"
     --body "Snapshot of pr-autopilot $ver, made by publish.sh.") ||
   { echo "publish: $branch is pushed, but its PR couldn't be opened; run again: ./publish.sh${mode:+ $mode}"; exit 1; }
 echo "publish: done -> $url"
+[[ -z $same ]] || { echo "publish: GitHub's main already has this code, so that PR changes nothing now: close it"; exit 0; }
 echo "publish: CodeRabbit doesn't review it by itself, and its skipped check looks passed: comment \"@coderabbitai full review\" on the PR, then merge it"

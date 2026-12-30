@@ -15,7 +15,8 @@ cat > "$W/bin/gh" <<'S'
 case "$1 $2" in
   "auth status") [[ -z ${GH_OUT:-} ]] ;;
   "pr list") echo "$*" >> "$W/listed"; [[ -s $W/open ]] || echo '[]' > "$W/open"
-    f=. ; while (($#)); do [[ $1 != --jq ]] || f=$2; shift; done; jq -r "$f" "$W/open" ;;
+    f=. l=30; while (($#)); do [[ $1 != --jq ]] || f=$2; [[ $1 != --limit ]] || l=$2; shift; done
+    jq --argjson l "$l" '.[:$l]' "$W/open" | jq -r "$f" ;;
   "pr create") [[ -z ${PR_FAIL:-} ]] || exit 1; echo "$*" >> "$W/created"
     while [[ $1 != --head ]]; do shift; done
     printf '[{"url":"https://x/pull/1","headRefName":"%s","isCrossRepository":false}]' "$2" > "$W/open"; echo https://x/pull/1 ;;
@@ -170,6 +171,35 @@ echo 9 > code; git commit -qam "private 9"; git tag -a v1.0.0+1 -m x; pub >/dev/
 echo 9b > code; git commit -qam "private 9b"
 has "regex characters in the version: the open PR is seen" "GitHub's publish-v1.0.0+1 has changes" "$(pub)"
 eq "regex characters in the version: no second branch" "" "$(hub branch --list 'publish-v1.0.0+1-2')"
+
+# a private revert to GitHub's code while the PR is open: the PR must not keep the reverted change
+pub --imported >/dev/null; merge refs/heads/public squash
+next 20; pub >/dev/null; a=$(git rev-parse HEAD~); git checkout -q "$a" -- code; git commit -qm "private undo"
+has "undone while the PR is open: says so" "changes nothing now" "$(pub)"
+eq "undone while the PR is open: the PR is emptied" "$(hub rev-parse 'main^{tree}')" "$(hub rev-parse 'publish-fix20^{tree}')"
+tip=$(hub rev-parse publish-fix20); pub >/dev/null
+eq "undone while the PR is open: a rerun adds nothing" "$tip" "$(hub rev-parse publish-fix20)"
+rm -f "$W/open"; has "undone and the PR closed: nothing to do" "already has this code" "$(pub)"
+
+# this version's PR comes after hundreds of others
+next 21; pub >/dev/null; n=$(created)
+jq '[range(1500) | {url: "https://x/o/\(.)", headRefName: "other-\(.)", isCrossRepository: false}] + .' "$W/open" > "$W/many"; mv "$W/many" "$W/open"
+echo 21b > code; git commit -qam "private 21b"; pub >/dev/null
+eq "many open PRs: ours is still found" "$n" "$(created)"
+merge refs/heads/public squash
+
+# publish-fix22-2 is fix22's second branch, not the first of a version named fix22-2
+next 22; pub >/dev/null; merge refs/heads/public squash
+echo 22b > code; git commit -qam "private 22b"; pub >/dev/null
+tip=$(hub rev-parse publish-fix22-2)
+next 22-2; has "a version named like a branch suffix: its own branch" "to publish-fix22-2-2" "$(PR_FAIL=1 pub)"
+eq "a version named like a branch suffix: the other PR is kept" "$tip" "$(hub rev-parse publish-fix22-2)"
+rm -f "$W/open"; has "a version named like a branch suffix: also with that PR closed" "to publish-fix22-2-2" "$(pub)"
+echo 22c > code; git commit -qam "private 22c"
+has "a version named like a branch suffix: its PR is reused" "to publish-fix22-2-2" "$(pub)"
+# a new tag on the code of a pending PR
+git tag -a fix23 -m x; rm -f "$W/open"; pub >/dev/null; n=$(created); pub >/dev/null
+eq "a new version of the same code: its PR is found again" "$n" "$(created)"
 
 eq "every gh call names the public repo" "" "$(cat "$W/listed" "$W/created" | grep -v -- '--repo pub/hub ')"
 
