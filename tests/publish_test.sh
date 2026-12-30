@@ -139,6 +139,31 @@ git checkout -q "$a" -- code; git commit -qm "private revert"; echo 8b > code; g
 has "a revert committed here too: goes ahead" "done ->" "$(pub)"
 merge refs/heads/public squash
 
+# the reverted files in a local topic, merged with nothing taken from it, are not an import either
+next 10; a=$(git rev-parse HEAD); next 11
+git checkout -q -b topic "$a"; git commit -q --allow-empty -m "private topic"; git checkout -q main
+pub >/dev/null; merge refs/heads/public squash; merge "$a" revert
+next 12; git merge -q -s ours -m "private merge" topic
+has "a revert, its files in a merged topic: refused" "would undo them" "$(pub)"
+eq "a revert, its files in a merged topic: nothing pushed" "" "$(hub branch --list publish-fix12)"
+pub --imported >/dev/null; merge refs/heads/public squash
+
+# an older snapshot of ours, merged while a newer one is pending
+next 13; pub >/dev/null; rm -f "$W/open"; s13=$(git rev-parse refs/heads/public)
+next 14; pub >/dev/null; rm -f "$W/open"; b=$(hub rev-parse main)
+at() { MERGE=1 git push -qf public "$1:refs/heads/main"; }   # set GitHub's main
+m=$(git commit-tree "$s13^{tree}" -p "$b" -p "$s13" -m merge); sq=$(git commit-tree "$s13^{tree}" -p "$b" -m squash)
+back=$(git commit-tree "$b^{tree}" -p "$m" -m revert); edit=$(git commit-tree "$(git rev-parse "$theirs^{tree}")" -p "$m" -m edit)
+again=$(git commit-tree "$s13^{tree}" -p "$edit" -m again)
+next 15; keep=$(git rev-parse refs/heads/public)
+at "$back"; has "older snapshot merged, then reverted: refused" "would undo them" "$(pub)"
+at "$edit"; has "older snapshot merged, then edited: refused" "would undo them" "$(pub)"
+at "$again"; has "older snapshot merged, edited and put back: refused" "would undo them" "$(pub)"
+at "$sq"; has "older snapshot squash-merged late: goes ahead" "done ->" "$(pub)"
+rm -f "$W/open"; hub branch -qD publish-fix15; git update-ref refs/heads/public "$keep"
+at "$m"; has "older snapshot merged late: goes ahead" "done ->" "$(pub)"
+merge refs/heads/public squash
+
 # a version with regex characters still finds its open PR
 echo 9 > code; git commit -qam "private 9"; git tag -a v1.0.0+1 -m x; pub >/dev/null
 ( cd "$W/web" && git fetch -q && git checkout -q publish-v1.0.0+1 && echo r9 > code && git commit -qam r9 && git push -q origin publish-v1.0.0+1 )

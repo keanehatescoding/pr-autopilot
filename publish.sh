@@ -81,16 +81,29 @@ branch=${pr%% *} url=${pr#* } head=
 [[ -z $pr ]] || head=$(git rev-parse "refs/remotes/$REMOTE/$branch")
 # A snapshot replaces every file, so changes made on GitHub and never brought here would be undone.
 # Known here: what the last snapshot already contains, its files, and files committed here since then.
-# Files from before it don't count: on GitHub they are a revert.
+# Files from before it don't count: on GitHub they are a revert. Nor do those of a merged local topic.
 old=$(git rev-parse -q --verify refs/heads/public || true) known= unseen=
 if [[ -n $old ]]; then
   last=$(git rev-parse "$old^{tree}")   # awk reads to the end: leaving early would fail git log
-  known=$(git log --format=%T HEAD | awk -v t="$last" '!found { print } $0 == t { found = 1 } END { exit !found }') || known=$last
+  known=$(git log --first-parent --format=%T HEAD | awk -v t="$last" '!found { print } $0 == t { found = 1 } END { exit !found }') || known=$last
 fi
+# true if, since it left "public", $1 only moved forward through our snapshots: an older one merged late
+only_ours() {
+  local new seq c p i=0
+  new=$(git log --first-parent --reverse --format='%H %T' "$1" "^$old") && [[ -n $new ]] || return 1
+  p=$(git rev-parse -q --verify "${new%% *}^") || return 1
+  mapfile -t seq < <(git log --first-parent --reverse --format='%H %T' "$old")
+  while (( i < ${#seq[@]} )) && ! git merge-base --is-ancestor "$p" "${seq[i]% *}"; do i=$((i+1)); done
+  while read -r _ c; do
+    while (( i < ${#seq[@]} )) && [[ ${seq[i]#* } != "$c" ]]; do i=$((i+1)); done
+    (( i < ${#seq[@]} )) || return 1
+  done <<<"$new"
+}
 if [[ $mode != --imported ]]; then
   for r in "$main" ${head:+"refs/remotes/$REMOTE/$branch"}; do   # name them all: --imported vouches for each
     [[ -n $old ]] && git merge-base --is-ancestor "$r" "$old" && continue
     [[ -n $known ]] && $GREP -qxF -- "$(git rev-parse "$r^{tree}")" <<<"$known" && continue
+    [[ -n $old ]] && only_ours "$r" && continue
     unseen=1
     echo "publish: GitHub's ${r##*/} has changes that were not committed here since the last publish; this would undo them."
     echo "publish: compare with: git diff $r HEAD"
