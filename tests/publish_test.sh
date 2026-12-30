@@ -14,8 +14,11 @@ cat > "$W/bin/gh" <<'S'
 #!/bin/bash
 case "$1 $2" in
   "auth status") [[ -z ${GH_OUT:-} ]] ;;
-  "pr list") cat "$W/open" 2>/dev/null; exit 0 ;;
-  "pr create") [[ -z ${PR_FAIL:-} ]] || exit 1; echo "$*" >> "$W/created"; echo https://x/pull/1 | tee "$W/open" ;;
+  "pr list") echo "$*" >> "$W/listed"; [[ -s $W/open ]] || echo '[]' > "$W/open"
+    while [[ $1 != --jq ]]; do shift; done; jq -r "$2" "$W/open" ;;
+  "pr create") [[ -z ${PR_FAIL:-} ]] || exit 1; echo "$*" >> "$W/created"
+    while [[ $1 != --head ]]; do shift; done
+    printf '[{"url":"https://x/pull/1","headRefName":"%s","isCrossRepository":false}]' "$2" > "$W/open"; echo https://x/pull/1 ;;
   *) exit 9 ;;
 esac
 S
@@ -81,13 +84,47 @@ has "changes only on GitHub: refused" "would undo them" "$(pub)"
 eq "changes only on GitHub: nothing pushed" "" "$(hub branch --list publish-fix5)"
 eq "changes only on GitHub: public kept" "$before" "$(git rev-parse refs/heads/public)"
 has "--imported: goes ahead" "done ->" "$(pub --imported)"
-# commits added to the PR branch on GitHub are never overwritten
+# commits added to the PR branch on GitHub are never overwritten, and are built on once they are here
 ( cd "$W/web" && git fetch -q && git checkout -q publish-fix5 && echo more > code && git commit -qam more && git push -q origin publish-fix5 )
 theirs=$(hub rev-parse publish-fix5); before=$(git rev-parse refs/heads/public)
 echo 5b > code; git commit -qam "private 5b"
-has "PR branch moved: refused" "the push failed" "$(pub --imported)"
+out=$(pub)
+has "PR branch moved: refused" "GitHub's publish-fix5 has changes" "$out"
+has "PR branch moved: main's changes are named too" "GitHub's main has changes" "$out"
 eq "PR branch moved: kept" "$theirs" "$(hub rev-parse publish-fix5)"
-eq "PR branch moved: public put back" "$before" "$(git rev-parse refs/heads/public)"
+eq "PR branch moved: public kept" "$before" "$(git rev-parse refs/heads/public)"
+has "PR branch imported: updated" "done ->" "$(pub --imported)"
+eq "PR branch imported: on top of it" "$theirs" "$(hub rev-parse publish-fix5^)"
+# main moved on while the PR is open: the snapshot joins both
+tip=$(hub rev-parse publish-fix5); b=$(hub rev-parse main)
+m=$(git commit-tree "$b^{tree}" -p "$b" -m other); MERGE=1 git push -q public "$m:refs/heads/main"
+echo 5c > code; git commit -qam "private 5c"; pub --imported >/dev/null
+eq "main moved: joins the PR and main" "$tip $m" "$(hub log -1 --format=%P publish-fix5)"
+# a refused push puts "public" back
+echo 5d > code; git commit -qam "private 5d"; before=$(git rev-parse refs/heads/public)
+printf '#!/bin/bash\nexit 1\n' > "$W/hub.git/hooks/update"; chmod 755 "$W/hub.git/hooks/update"
+has "push fails: says so" "the push failed" "$(pub --imported)"
+eq "push fails: public put back" "$before" "$(git rev-parse refs/heads/public)"
+rm "$W/hub.git/hooks/update"; pub --imported >/dev/null
+
+# squash-merged with its branch left behind, and more work under the same version
+b=$(hub rev-parse main); sq=$(git commit-tree 'refs/heads/public^{tree}' -p "$b" -m squash)
+MERGE=1 git push -q public "$sq:refs/heads/main"; left=$(hub rev-parse publish-fix5)
+echo 5e > code; git commit -qam "private 5e"
+printf '[{"url":"https://x/evil","headRefName":"publish-fix5","isCrossRepository":true}]' > "$W/open"
+out=$(pub)
+has "squash-merged, branch kept: a fresh branch" "to publish-fix5-2" "$out"
+eq "a fork's PR of that name is not ours" 0 "$(grep -c evil <<<"$out")"
+eq "fresh branch: on GitHub's main" "$sq" "$(hub rev-parse publish-fix5-2^)"
+eq "fresh branch: the old one is untouched" "$left" "$(hub rev-parse publish-fix5)"
+echo 5f > code; git commit -qam "private 5f"
+has "fresh branch: its open PR is reused" "to publish-fix5-2" "$(pub)"
+
+# a failed PR after --imported: the retry it names works
+rm -f "$W/open"; ( cd "$W/web" && git fetch -q && git checkout -q --detach origin/main && echo r2 > code && git commit -qam r2 && MERGE=1 git push -q origin HEAD:main )
+next 6; has "PR fails after --imported: the retry keeps it" "run again: ./publish.sh --imported" "$(PR_FAIL=1 pub --imported)"
+has "that retry opens the PR" "done ->" "$(pub --imported)"
+eq "every gh call names the public repo" "" "$(cat "$W/listed" "$W/created" | grep -v -- '--repo pub/hub ')"
 
 echo "$PASS passed, ${#FAILS[@]} failed  (publish.sh)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done

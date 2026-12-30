@@ -61,43 +61,62 @@ echo "publish: scan clean ($(git ls-files | wc -l) files)"
 # 2. where GitHub is now
 command -v gh >/dev/null && gh auth status >/dev/null 2>&1 || { echo "publish: gh is missing or not signed in (gh auth login); nothing published"; exit 1; }
 main=refs/remotes/$REMOTE/main
-git fetch -q --no-tags "$REMOTE" "+refs/heads/main:$main" || { echo "publish: couldn't fetch $REMOTE; nothing published"; exit 1; }
+git fetch -q --prune --no-tags "$REMOTE" "+refs/heads/main:$main" "+refs/heads/publish-*:refs/remotes/$REMOTE/publish-*" ||
+  { echo "publish: couldn't fetch $REMOTE; nothing published"; exit 1; }
 tree=$(git rev-parse 'HEAD^{tree}')
 if [[ $(git rev-parse "$main^{tree}") == "$tree" ]]; then
   git update-ref refs/heads/public "$main"
   echo "publish: GitHub's main already has this code"; exit 0
 fi
+# gh would otherwise pick a repo itself when there is another GitHub remote
+[[ $(git remote get-url "$REMOTE") =~ ([^/:]+/[^/:]+)$ ]] || { echo "publish: no OWNER/REPO in the URL of $REMOTE"; exit 1; }
+repo=${BASH_REMATCH[1]%.git}
+ver=$(git describe --tags --abbrev=0 2>/dev/null || git rev-parse --short HEAD)
+# this version's open PR, if any; one from a fork can use the same branch name and is not ours
+pr=$(gh pr list --repo "$repo" --base main --state open --limit 200 --json url,headRefName,isCrossRepository \
+  --jq "[.[] | select((.isCrossRepository | not) and (.headRefName | test(\"^publish-$ver(-[0-9]+)?\$\")))][0] // empty | \"\(.headRefName) \(.url)\"") ||
+  { echo "publish: couldn't list the PRs of $repo; nothing published"; exit 1; }
+branch=${pr%% *} url=${pr#* } head=
+[[ -z $pr ]] || head=$(git rev-parse "refs/remotes/$REMOTE/$branch")
 # A snapshot replaces every file, so changes made on GitHub and never brought here would be undone.
-trees=$(git log --format=%T HEAD)
-if [[ $mode != --imported ]] && ! $GREP -qxF -- "$(git rev-parse "$main^{tree}")" <<<"$trees"; then
-  echo "publish: GitHub's main has changes that were never committed here; this would undo them."
-  echo "publish: compare with: git diff $main HEAD"
-  echo "publish: once they are in the code here, run: ./publish.sh --imported"; exit 1
+trees=$(git log --format=%T HEAD) unseen=
+if [[ $mode != --imported ]]; then
+  for r in "$main" ${head:+"refs/remotes/$REMOTE/$branch"}; do   # name them all: --imported vouches for each
+    $GREP -qxF -- "$(git rev-parse "$r^{tree}")" <<<"$trees" && continue
+    unseen=1
+    echo "publish: GitHub's ${r##*/} has changes that were never committed here; this would undo them."
+    echo "publish: compare with: git diff $r HEAD"
+  done
+  [[ -z $unseen ]] || { echo "publish: once they are all in the code here, run: ./publish.sh --imported"; exit 1; }
 fi
 
-# 3. one snapshot commit on the branch "public" (the working tree and main are not touched), on top of
-# GitHub's main, or of the last snapshot while its PR is still open
+# 3. one snapshot commit on the branch "public" (the working tree and main are not touched): on top of
+# the open PR, or of the last snapshot if it isn't merged yet, or of GitHub's main
 old=$(git rev-parse -q --verify refs/heads/public || true)
-parent=$(git rev-parse "$main")
-[[ -n $old ]] && git merge-base --is-ancestor "$parent" "$old" && parent=$old
-ver=$(git describe --tags --abbrev=0 2>/dev/null || git rev-parse --short HEAD)
-if [[ $(git rev-parse "$parent^{tree}") == "$tree" ]]; then c=$parent
-else c=$(git commit-tree "$tree" -p "$parent" -m "pr-autopilot $ver"); fi
+parents=("$(git rev-parse "$main")")
+if [[ -n $head ]]; then
+  if git merge-base --is-ancestor "$main" "$head"; then parents=("$head"); else parents=("$head" "${parents[0]}"); fi
+elif [[ -n $old ]] && git merge-base --is-ancestor "$main" "$old"; then parents=("$old"); fi
+if (( ${#parents[@]} == 1 )) && [[ $(git rev-parse "${parents[0]}^{tree}") == "$tree" ]]; then c=${parents[0]}
+else c=$(git commit-tree "$tree" $(printf -- '-p %s ' "${parents[@]}") -m "pr-autopilot $ver"); fi
+if [[ -z $head ]]; then   # a branch left from a squash-merged or closed PR can't take this commit: use the next name
+  branch=publish-$ver n=1
+  while git rev-parse -q --verify "refs/remotes/$REMOTE/$branch" >/dev/null &&
+        ! git merge-base --is-ancestor "refs/remotes/$REMOTE/$branch" "$c"; do branch=publish-$ver-$((++n)); done
+fi
 git update-ref refs/heads/public "$c"
 
 # 4. push that branch only: no tags, no other branch, never forced
-branch=publish-$ver
 if ! git push --no-tags "$REMOTE" "refs/heads/public:refs/heads/$branch"; then
   # doctor takes the branch "public" for what was published
   if [[ -n $old ]]; then git update-ref refs/heads/public "$old"; else git update-ref -d refs/heads/public; fi
-  echo "publish: the push failed; nothing published (if $branch has commits made on GitHub, bring them here first)"; exit 1
+  echo "publish: the push failed; nothing published"; exit 1
 fi
 echo "publish: pushed snapshot $(git rev-parse --short "$c") to $branch"
 
 # 5. its pull request; running this again after a failure here finishes the job
-url=$(gh pr list --head "$branch" --base main --state open --json url --jq '.[0].url // empty') &&
-  { [[ -n $url ]] || url=$(gh pr create --base main --head "$branch" --title "pr-autopilot $ver" \
-      --body "Snapshot of pr-autopilot $ver, made by publish.sh."); } ||
-  { echo "publish: $branch is pushed, but its PR couldn't be opened; run ./publish.sh again"; exit 1; }
+[[ -n $url ]] || url=$(gh pr create --repo "$repo" --base main --head "$branch" --title "pr-autopilot $ver" \
+    --body "Snapshot of pr-autopilot $ver, made by publish.sh.") ||
+  { echo "publish: $branch is pushed, but its PR couldn't be opened; run again: ./publish.sh${mode:+ $mode}"; exit 1; }
 echo "publish: done -> $url"
 echo "publish: CodeRabbit doesn't review it by itself, and its skipped check looks passed: comment \"@coderabbitai full review\" on the PR, then merge it"
