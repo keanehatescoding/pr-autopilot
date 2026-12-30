@@ -15,7 +15,7 @@ cat > "$W/bin/gh" <<'S'
 case "$1 $2" in
   "auth status") [[ -z ${GH_OUT:-} ]] ;;
   "pr list") echo "$*" >> "$W/listed"; [[ -s $W/open ]] || echo '[]' > "$W/open"
-    while [[ $1 != --jq ]]; do shift; done; jq -r "$2" "$W/open" ;;
+    f=. ; while (($#)); do [[ $1 != --jq ]] || f=$2; shift; done; jq -r "$f" "$W/open" ;;
   "pr create") [[ -z ${PR_FAIL:-} ]] || exit 1; echo "$*" >> "$W/created"
     while [[ $1 != --head ]]; do shift; done
     printf '[{"url":"https://x/pull/1","headRefName":"%s","isCrossRepository":false}]' "$2" > "$W/open"; echo https://x/pull/1 ;;
@@ -90,7 +90,11 @@ theirs=$(hub rev-parse publish-fix5); before=$(git rev-parse refs/heads/public)
 echo 5b > code; git commit -qam "private 5b"
 out=$(pub)
 has "PR branch moved: refused" "GitHub's publish-fix5 has changes" "$out"
-has "PR branch moved: main's changes are named too" "GitHub's main has changes" "$out"
+eq "PR branch moved: main, imported before, is not asked about again" 0 "$(grep -c "GitHub's main has" <<<"$out")"
+( cd "$W/web" && git checkout -q --detach origin/main && echo hot > code && git commit -qam hot && MERGE=1 git push -q origin HEAD:main )
+out=$(pub)
+has "both moved: the PR branch is named" "GitHub's publish-fix5 has changes" "$out"
+has "both moved: main is named too" "GitHub's main has changes" "$out"
 eq "PR branch moved: kept" "$theirs" "$(hub rev-parse publish-fix5)"
 eq "PR branch moved: public kept" "$before" "$(git rev-parse refs/heads/public)"
 has "PR branch imported: updated" "done ->" "$(pub --imported)"
@@ -124,6 +128,24 @@ has "fresh branch: its open PR is reused" "to publish-fix5-2" "$(pub)"
 rm -f "$W/open"; ( cd "$W/web" && git fetch -q && git checkout -q --detach origin/main && echo r2 > code && git commit -qam r2 && MERGE=1 git push -q origin HEAD:main )
 next 6; has "PR fails after --imported: the retry keeps it" "run again: ./publish.sh --imported" "$(PR_FAIL=1 pub --imported)"
 has "that retry opens the PR" "done ->" "$(pub --imported)"
+# a revert made on GitHub has files that were here once: that is not an import
+merge() { local b; b=$(hub rev-parse main); MERGE=1 git push -q public "$(git commit-tree "$1^{tree}" -p "$b" -m "$2"):refs/heads/main"; rm -f "$W/open"; }
+a=$(git rev-parse HEAD); merge refs/heads/public squash
+next 7; pub >/dev/null; merge refs/heads/public squash; merge "$a" revert
+next 8
+has "a revert on GitHub: refused" "would undo them" "$(pub)"
+eq "a revert on GitHub: nothing pushed" "" "$(hub branch --list 'publish-fix8*')"
+git checkout -q "$a" -- code; git commit -qm "private revert"; echo 8b > code; git commit -qam "private 8b"
+has "a revert committed here too: goes ahead" "done ->" "$(pub)"
+merge refs/heads/public squash
+
+# a version with regex characters still finds its open PR
+echo 9 > code; git commit -qam "private 9"; git tag -a v1.0.0+1 -m x; pub >/dev/null
+( cd "$W/web" && git fetch -q && git checkout -q publish-v1.0.0+1 && echo r9 > code && git commit -qam r9 && git push -q origin publish-v1.0.0+1 )
+echo 9b > code; git commit -qam "private 9b"
+has "regex characters in the version: the open PR is seen" "GitHub's publish-v1.0.0+1 has changes" "$(pub)"
+eq "regex characters in the version: no second branch" "" "$(hub branch --list 'publish-v1.0.0+1-2')"
+
 eq "every gh call names the public repo" "" "$(cat "$W/listed" "$W/created" | grep -v -- '--repo pub/hub ')"
 
 echo "$PASS passed, ${#FAILS[@]} failed  (publish.sh)"

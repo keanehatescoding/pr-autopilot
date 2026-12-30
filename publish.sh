@@ -73,18 +73,26 @@ fi
 repo=${BASH_REMATCH[1]%.git}
 ver=$(git describe --tags --abbrev=0 2>/dev/null || git rev-parse --short HEAD)
 # this version's open PR, if any; one from a fork can use the same branch name and is not ours
-pr=$(gh pr list --repo "$repo" --base main --state open --limit 200 --json url,headRefName,isCrossRepository \
-  --jq "[.[] | select((.isCrossRepository | not) and (.headRefName | test(\"^publish-$ver(-[0-9]+)?\$\")))][0] // empty | \"\(.headRefName) \(.url)\"") ||
+pr=$(gh pr list --repo "$repo" --base main --state open --limit 200 --json url,headRefName,isCrossRepository |
+  jq -r --arg b "publish-$ver" '[.[] | select((.isCrossRepository | not) and (.headRefName | . == $b or
+    (startswith($b + "-") and (.[($b | length) + 1:] | test("^[0-9]+$")))))][0] // empty | "\(.headRefName) \(.url)"') ||
   { echo "publish: couldn't list the PRs of $repo; nothing published"; exit 1; }
 branch=${pr%% *} url=${pr#* } head=
 [[ -z $pr ]] || head=$(git rev-parse "refs/remotes/$REMOTE/$branch")
 # A snapshot replaces every file, so changes made on GitHub and never brought here would be undone.
-trees=$(git log --format=%T HEAD) unseen=
+# Known here: what the last snapshot already contains, its files, and files committed here since then.
+# Files from before it don't count: on GitHub they are a revert.
+old=$(git rev-parse -q --verify refs/heads/public || true) known= unseen=
+if [[ -n $old ]]; then
+  last=$(git rev-parse "$old^{tree}")   # awk reads to the end: leaving early would fail git log
+  known=$(git log --format=%T HEAD | awk -v t="$last" '!found { print } $0 == t { found = 1 } END { exit !found }') || known=$last
+fi
 if [[ $mode != --imported ]]; then
   for r in "$main" ${head:+"refs/remotes/$REMOTE/$branch"}; do   # name them all: --imported vouches for each
-    $GREP -qxF -- "$(git rev-parse "$r^{tree}")" <<<"$trees" && continue
+    [[ -n $old ]] && git merge-base --is-ancestor "$r" "$old" && continue
+    [[ -n $known ]] && $GREP -qxF -- "$(git rev-parse "$r^{tree}")" <<<"$known" && continue
     unseen=1
-    echo "publish: GitHub's ${r##*/} has changes that were never committed here; this would undo them."
+    echo "publish: GitHub's ${r##*/} has changes that were not committed here since the last publish; this would undo them."
     echo "publish: compare with: git diff $r HEAD"
   done
   [[ -z $unseen ]] || { echo "publish: once they are all in the code here, run: ./publish.sh --imported"; exit 1; }
@@ -92,7 +100,6 @@ fi
 
 # 3. one snapshot commit on the branch "public" (the working tree and main are not touched): on top of
 # the open PR, or of the last snapshot if it isn't merged yet, or of GitHub's main
-old=$(git rev-parse -q --verify refs/heads/public || true)
 parents=("$(git rev-parse "$main")")
 if [[ -n $head ]]; then
   if git merge-base --is-ancestor "$main" "$head"; then parents=("$head"); else parents=("$head" "${parents[0]}"); fi
