@@ -32,6 +32,10 @@ CLAUDE_TOKEN_FILE=$STATE/claude-token; MODEL_TRIALS=$STATE/model-trials.json
 mkdir -p "$STATE" "$LOGS" "$AGENT_CFG"
 HOME=$W/home; mkdir -p "$HOME"                       # no real logins in known_secrets
 gh() { [[ "$*" == "auth token" ]] && echo "fakeGhToken0123456789abcdefXYZ"; }
+# ---- a daemon that is already gone: no match, and nothing on stderr (the next tick reports that as a script error) ----
+# 4194305 is above the kernel's largest pid_max, so it never exists
+no "egress_pid_matches: a dead PID does not match"  egress_pid_matches 4194305 tinyproxy.conf
+eq "egress_pid_matches: a dead PID is silent"  ""  "$(egress_pid_matches 4194305 tinyproxy.conf 2>&1)"
 # ---- production hardening: the current day/log file is resolved at call time, not at startup ----
 eq "today(): follows the wall clock"        "$(date +%F)"              "$(today)"
 eq "today(): honours a test override"       "2000-01-01"                "$(TODAY=2000-01-01; today)"

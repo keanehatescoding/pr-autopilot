@@ -936,7 +936,7 @@ agent_proxy_port() { # <agent>: its own host port (none gets one after the agent
 egress_pid_matches() { # <pid> <marker>: true when the PID is alive and its command line names our daemon's file
   local pid=${1:-} marker=${2:-} cmd
   [[ $pid =~ ^[0-9]+$ && -n $marker ]] || return 1
-  cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+  cmd=$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline") || return 1   # 2> first: the PID may be gone, and < reports that itself
   [[ -n $cmd && $cmd == *"$marker"* ]]
 }
 egress_listener_owned() { # <pid> <port>: every listener that would take a 127.0.0.1:<port> connect is <pid>'s
@@ -3437,7 +3437,7 @@ learn_proxy_stop() { # stop every daemon of the learning proxies (their own dirs
       [[ -f $f ]] || continue
       pid=$(cat "$f" 2>/dev/null)
       if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+        cmd=$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" || true)
         # Only signal our own proxy: a stale pid file may name a reused PID.
         [[ $cmd == *"$STATE/egress-learn/$a/"* ]] && kill "$pid" 2>/dev/null || true
       fi
