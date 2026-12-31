@@ -23,7 +23,7 @@ case "$1 $2" in
   *) exit 9 ;;
 esac
 S
-printf '#!/bin/bash\n[[ -z ${LEAK:-} ]]\n' > "$W/bin/gitleaks"; chmod 755 "$W/bin/"*
+printf '#!/bin/bash\n[[ -z ${MEANWHILE:-} ]] || { echo unscanned > code; git commit -qam unscanned; }\n[[ -z ${LEAK:-} ]]\n' > "$W/bin/gitleaks"; chmod 755 "$W/bin/"*
 git init -q --bare -b main "$W/hub.git"
 cd "$W/repo" || exit 1
 git init -q -b main && git config user.name test && git config user.email test@localhost
@@ -206,6 +206,33 @@ echo 24 > code; git commit -qam "private 24"; git tag -a 0 -m x; rm -f "$W/open"
 echo 24b > code; git commit -qam "private 24b"
 has "version 0: its PR is reused" "to publish-0"$'\n' "$(pub)"
 eq "version 0: no second PR" "$n" "$(created)"
+
+# a second run while the first one's push hangs and then fails; the hook's child outlives the push
+echo 25 > code; git commit -qam "private 25"; before=$(git rev-parse refs/heads/public); rm -f "$W/in" "$W/go"
+cat > "$W/hub.git/hooks/update" <<'S'
+#!/bin/bash
+[[ ! -e $W/in ]] || exit 0
+sleep 20 >/dev/null 2>&1 & echo $! > "$W/child"
+touch "$W/in"; for ((i=0; i<200; i++)); do [[ -e $W/go ]] && break; sleep 0.05; done; exit 1
+S
+chmod 755 "$W/hub.git/hooks/update"
+pub > "$W/first" & first=$!
+for ((i=0; i<200; i++)); do [[ -e $W/in ]] && break; sleep 0.05; done
+has "a second run at the same time: refused" "another publish is running" "$(pub)"
+has "a second run at the same time: --check still works" "scan clean" "$(pub --check)"
+touch "$W/go"; wait "$first"
+has "the first run: its push failed" "the push failed" "$(cat "$W/first")"
+eq "the first run: public put back" "$before" "$(git rev-parse refs/heads/public)"
+has "after it: the lock is free" "done ->" "$(pub)"
+eq "after it: public is what was published" "$(hub rev-parse publish-0)" "$(git rev-parse refs/heads/public)"
+kill "$(cat "$W/child")" 2>/dev/null; rm "$W/hub.git/hooks/update"
+
+# a commit made while the scan runs was not scanned
+echo 26 > code; git commit -qam "private 26"
+has "a commit during the scan: the run goes on" "done ->" "$(MEANWHILE=1 pub)"
+eq "a commit during the scan: only the scanned one is published" 26 "$(hub show publish-0:code)"
+has "a commit during the scan: published by the next run" "done ->" "$(pub)"
+eq "a commit during the scan: then it is there" unscanned "$(hub show publish-0:code)"
 
 eq "every gh call names the public repo" "" "$(cat "$W/listed" "$W/created" | grep -v -- '--repo pub/hub ')"
 

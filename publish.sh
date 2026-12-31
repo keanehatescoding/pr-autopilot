@@ -21,9 +21,11 @@ mode=${1:-}
 git remote get-url "$REMOTE" >/dev/null 2>&1 || { echo "publish: no git remote named '$REMOTE'"; exit 1; }
 [[ -z $(git status --porcelain) ]] || { echo "publish: there are uncommitted or untracked files; commit them first (git status)"; exit 1; }
 
+src=$(git rev-parse HEAD)   # this commit is scanned and published, even if another one is made meanwhile
+
 # 1. nothing secret in what would be published
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-git archive HEAD | tar -x -C "$tmp"
+git archive "$src" | tar -x -C "$tmp"
 bad=0
 if command -v gitleaks >/dev/null; then
   gitleaks detect --no-git --no-banner --redact -c "$HERE/.gitleaks.toml" -s "$tmp" >"$tmp.leaks" 2>&1 || { echo "publish: gitleaks found something:"; tail -n 30 "$tmp.leaks"; bad=1; }
@@ -60,14 +62,18 @@ echo "publish: scan clean ($(git ls-files | wc -l) files)"
 
 # 2. where GitHub is now
 command -v gh >/dev/null && gh auth status >/dev/null 2>&1 || { echo "publish: gh is missing or not signed in (gh auth login); nothing published"; exit 1; }
+# One run at a time from here: a failed push puts "public" back, which could undo another run's record.
+# fetch and push don't get the lock, as a background gc or ssh they leave behind would keep it.
+exec 9>>"$(git rev-parse --git-common-dir)/publish.lock"
+flock -n 9 || { echo "publish: another publish is running; nothing published"; exit 1; }
 main=refs/remotes/$REMOTE/main
-git fetch -q --prune --no-tags "$REMOTE" "+refs/heads/main:$main" "+refs/heads/publish-*:refs/remotes/$REMOTE/publish-*" ||
+git fetch -q --prune --no-tags "$REMOTE" "+refs/heads/main:$main" "+refs/heads/publish-*:refs/remotes/$REMOTE/publish-*" 9>&- ||
   { echo "publish: couldn't fetch $REMOTE; nothing published"; exit 1; }
-tree=$(git rev-parse 'HEAD^{tree}')
+tree=$(git rev-parse "$src^{tree}")
 # gh would otherwise pick a repo itself when there is another GitHub remote
 [[ $(git remote get-url "$REMOTE") =~ ([^/:]+/[^/:]+)$ ]] || { echo "publish: no OWNER/REPO in the URL of $REMOTE"; exit 1; }
 repo=${BASH_REMATCH[1]%.git}
-ver=$(git describe --tags --abbrev=0 2>/dev/null || git rev-parse --short HEAD)
+ver=$(git describe --tags --abbrev=0 "$src" 2>/dev/null || git rev-parse --short "$src")
 # the version of the newest snapshot in $1 that isn't in GitHub's main; empty if there is none
 snapver() { git log --first-parent --format=%s "$1" "^$main" | awk '!found && /^pr-autopilot [^ ]+$/ { v = $2; found = 1 } END { print v }'; }
 # This version's open PR, if any. One from a fork can use the same branch name and is not ours, and
@@ -95,7 +101,7 @@ fi
 old=$(git rev-parse -q --verify refs/heads/public || true) known= unseen=
 if [[ -n $old ]]; then
   last=$(git rev-parse "$old^{tree}")   # awk reads to the end: leaving early would fail git log
-  known=$(git log --first-parent --format=%T HEAD | awk -v t="$last" '!found { print } $0 == t { found = 1 } END { exit !found }') || known=$last
+  known=$(git log --first-parent --format=%T "$src" | awk -v t="$last" '!found { print } $0 == t { found = 1 } END { exit !found }') || known=$last
 fi
 # true if, since it left "public", $1 only moved forward through our snapshots: an older one merged late
 only_ours() {
@@ -141,7 +147,7 @@ fi
 git update-ref refs/heads/public "$c"
 
 # 4. push that branch only: no tags, no other branch, never forced
-if ! git push --no-tags "$REMOTE" "refs/heads/public:refs/heads/$branch"; then
+if ! git push --no-tags "$REMOTE" "refs/heads/public:refs/heads/$branch" 9>&-; then
   # doctor takes the branch "public" for what was published
   if [[ -n $old ]]; then git update-ref refs/heads/public "$old"; else git update-ref -d refs/heads/public; fi
   echo "publish: the push failed; nothing published"; exit 1
