@@ -201,6 +201,12 @@ has "a version named like a branch suffix: its PR is reused" "to publish-fix22-2
 git tag -a fix23 -m x; rm -f "$W/open"; pub >/dev/null; n=$(created); pub >/dev/null
 eq "a new version of the same code: its PR is found again" "$n" "$(created)"
 
+# awk takes the version 0 for false; fix23's snapshot is still pending under it
+echo 24 > code; git commit -qam "private 24"; git tag -a 0 -m x; rm -f "$W/open"; pub >/dev/null; n=$(created)
+echo 24b > code; git commit -qam "private 24b"
+has "version 0: its PR is reused" "to publish-0"$'\n' "$(pub)"
+eq "version 0: no second PR" "$n" "$(created)"
+
 eq "every gh call names the public repo" "" "$(cat "$W/listed" "$W/created" | grep -v -- '--repo pub/hub ')"
 
 echo "$PASS passed, ${#FAILS[@]} failed  (publish.sh)"

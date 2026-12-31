@@ -69,7 +69,7 @@ tree=$(git rev-parse 'HEAD^{tree}')
 repo=${BASH_REMATCH[1]%.git}
 ver=$(git describe --tags --abbrev=0 2>/dev/null || git rev-parse --short HEAD)
 # the version of the newest snapshot in $1 that isn't in GitHub's main; empty if there is none
-snapver() { git log --first-parent --format=%s "$1" "^$main" | awk '!v && /^pr-autopilot [^ ]+$/ { v = $2 } END { print v }'; }
+snapver() { git log --first-parent --format=%s "$1" "^$main" | awk '!found && /^pr-autopilot [^ ]+$/ { v = $2; found = 1 } END { print v }'; }
 # This version's open PR, if any. One from a fork can use the same branch name and is not ours, and
 # publish-fix2-2 can be the second branch of fix2 or the first of fix2-2: its snapshot tells.
 prs=$(gh pr list --repo "$repo" --base main --state open --limit 1000000 --json url,headRefName,isCrossRepository |
