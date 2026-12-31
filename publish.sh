@@ -9,8 +9,9 @@
 #
 #   ./publish.sh            scan, then push the committed code and open (or update) its PR
 #   ./publish.sh --check    scan only; publish nothing
-#   ./publish.sh --imported the same as no option, when GitHub's main has changes made there (review
-#                           fixes) and you have already brought them into the code here
+#   ./publish.sh --imported the same as no option, after a run refused because of changes made on GitHub
+#                           (review fixes) and you brought them into the code here; it accepts only the
+#                           commits that run named, not newer ones
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); cd "$HERE"
 REMOTE=public
@@ -64,7 +65,8 @@ echo "publish: scan clean ($(git ls-files | wc -l) files)"
 command -v gh >/dev/null && gh auth status >/dev/null 2>&1 || { echo "publish: gh is missing or not signed in (gh auth login); nothing published"; exit 1; }
 # One run at a time from here: a failed push puts "public" back, which could undo another run's record.
 # fetch and push don't get the lock, as a background gc or ssh they leave behind would keep it.
-exec 9>>"$(git rev-parse --git-common-dir)/publish.lock"
+gitdir=$(git rev-parse --git-common-dir)
+exec 9>>"$gitdir/publish.lock"
 flock -n 9 || { echo "publish: another publish is running; nothing published"; exit 1; }
 main=refs/remotes/$REMOTE/main
 git fetch -q --prune --no-tags "$REMOTE" "+refs/heads/main:$main" "+refs/heads/publish-*:refs/remotes/$REMOTE/publish-*" 9>&- ||
@@ -74,12 +76,13 @@ tree=$(git rev-parse "$src^{tree}")
 [[ $(git remote get-url "$REMOTE") =~ ([^/:]+/[^/:]+)$ ]] || { echo "publish: no OWNER/REPO in the URL of $REMOTE"; exit 1; }
 repo=${BASH_REMATCH[1]%.git}
 ver=$(git describe --tags --abbrev=0 "$src" 2>/dev/null || git rev-parse --short "$src")
+stem=publish-${ver//[^A-Za-z0-9._-]/_}   # a "/" could clash with another branch, and the pre-push hook allows only these
 # the version of the newest snapshot in $1 that isn't in GitHub's main; empty if there is none
 snapver() { git log --first-parent --format=%s "$1" "^$main" | awk '!found && /^pr-autopilot [^ ]+$/ { v = $2; found = 1 } END { print v }'; }
 # This version's open PR, if any. One from a fork can use the same branch name and is not ours, and
 # publish-fix2-2 can be the second branch of fix2 or the first of fix2-2: its snapshot tells.
 prs=$(gh pr list --repo "$repo" --base main --state open --limit 1000000 --json url,headRefName,isCrossRepository |
-  jq -r --arg b "publish-$ver" '.[] | select((.isCrossRepository | not) and (.headRefName | . == $b or
+  jq -r --arg b "$stem" '.[] | select((.isCrossRepository | not) and (.headRefName | . == $b or
     (startswith($b + "-") and (.[($b | length) + 1:] | test("^[0-9]+$"))))) | "\(.headRefName) \(.url)"') ||
   { echo "publish: couldn't list the PRs of $repo; nothing published"; exit 1; }
 branch= url= head=
@@ -115,16 +118,22 @@ only_ours() {
     (( i < ${#seq[@]} )) || return 1
   done <<<"$new"
 }
-if [[ $mode != --imported ]]; then
-  for r in "$main" ${head:+"refs/remotes/$REMOTE/$branch"}; do   # name them all: --imported vouches for each
-    [[ -n $old ]] && git merge-base --is-ancestor "$r" "$old" && continue
-    [[ -n $known ]] && $GREP -qxF -- "$(git rev-parse "$r^{tree}")" <<<"$known" && continue
-    [[ -n $old ]] && only_ours "$r" && continue
-    unseen=1
-    echo "publish: GitHub's ${r##*/} has changes that were not committed here since the last publish; this would undo them."
-    echo "publish: compare with: git diff $r HEAD"
-  done
-  [[ -z $unseen ]] || { echo "publish: once they are all in the code here, run: ./publish.sh --imported"; exit 1; }
+asked=$gitdir/publish-asked   # the GitHub commits the last refusal named: all that --imported vouches for
+tips=()
+for r in "$main" ${head:+"refs/remotes/$REMOTE/$branch"}; do   # name them all: --imported vouches for each
+  tip=$(git rev-parse "$r")
+  [[ -n $old ]] && git merge-base --is-ancestor "$tip" "$old" && continue
+  [[ -n $known ]] && $GREP -qxF -- "$(git rev-parse "$tip^{tree}")" <<<"$known" && continue
+  [[ -n $old ]] && only_ours "$tip" && continue
+  tips+=("$tip")
+  [[ $mode == --imported && -f $asked ]] && $GREP -qxF -- "$tip" "$asked" && continue
+  unseen=1
+  echo "publish: GitHub's ${r##*/} has changes that were not committed here since the last publish; this would undo them."
+  echo "publish: compare with: git diff $tip HEAD"
+done
+if [[ -n $unseen ]]; then
+  printf '%s\n' "${tips[@]}" > "$asked"
+  echo "publish: once they are all in the code here, run: ./publish.sh --imported"; exit 1
 fi
 
 # 3. one snapshot commit on the branch "public" (the working tree and main are not touched): on top of
@@ -137,11 +146,11 @@ if (( ${#parents[@]} == 1 )) && [[ $(git rev-parse "${parents[0]}^{tree}") == "$
    [[ -n $head || $(snapver "${parents[0]}") == "$ver" ]]; then c=${parents[0]}
 else c=$(git commit-tree "$tree" $(printf -- '-p %s ' "${parents[@]}") -m "pr-autopilot $ver"); fi
 if [[ -z $head ]]; then   # a branch left from a squash-merged or closed PR can't take this commit, and one of another version isn't ours: use the next name
-  branch=publish-$ver n=1
+  branch=$stem n=1
   while h=$(git rev-parse -q --verify "refs/remotes/$REMOTE/$branch"); do
     v=$(snapver "$h")
     [[ -z $v || $v == "$ver" ]] && git merge-base --is-ancestor "$h" "$c" && break
-    branch=publish-$ver-$((++n))
+    branch=$stem-$((++n))
   done
 fi
 git update-ref refs/heads/public "$c"

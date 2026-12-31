@@ -103,7 +103,7 @@ eq "PR branch imported: on top of it" "$theirs" "$(hub rev-parse publish-fix5^)"
 # main moved on while the PR is open: the snapshot joins both
 tip=$(hub rev-parse publish-fix5); b=$(hub rev-parse main)
 m=$(git commit-tree "$b^{tree}" -p "$b" -m other); MERGE=1 git push -q public "$m:refs/heads/main"
-echo 5c > code; git commit -qam "private 5c"; pub --imported >/dev/null
+echo 5c > code; git commit -qam "private 5c"; pub >/dev/null; pub --imported >/dev/null
 eq "main moved: joins the PR and main" "$tip $m" "$(hub log -1 --format=%P publish-fix5)"
 # a refused push puts "public" back
 echo 5d > code; git commit -qam "private 5d"; before=$(git rev-parse refs/heads/public)
@@ -127,7 +127,7 @@ has "fresh branch: its open PR is reused" "to publish-fix5-2" "$(pub)"
 
 # a failed PR after --imported: the retry it names works
 rm -f "$W/open"; ( cd "$W/web" && git fetch -q && git checkout -q --detach origin/main && echo r2 > code && git commit -qam r2 && MERGE=1 git push -q origin HEAD:main )
-next 6; has "PR fails after --imported: the retry keeps it" "run again: ./publish.sh --imported" "$(PR_FAIL=1 pub --imported)"
+next 6; pub >/dev/null; has "PR fails after --imported: the retry keeps it" "run again: ./publish.sh --imported" "$(PR_FAIL=1 pub --imported)"
 has "that retry opens the PR" "done ->" "$(pub --imported)"
 # a revert made on GitHub has files that were here once: that is not an import
 merge() { local b; b=$(hub rev-parse main); MERGE=1 git push -q public "$(git commit-tree "$1^{tree}" -p "$b" -m "$2"):refs/heads/main"; rm -f "$W/open"; }
@@ -167,10 +167,10 @@ merge refs/heads/public squash
 
 # a version with regex characters still finds its open PR
 echo 9 > code; git commit -qam "private 9"; git tag -a v1.0.0+1 -m x; pub >/dev/null
-( cd "$W/web" && git fetch -q && git checkout -q publish-v1.0.0+1 && echo r9 > code && git commit -qam r9 && git push -q origin publish-v1.0.0+1 )
+( cd "$W/web" && git fetch -q && git checkout -q publish-v1.0.0_1 && echo r9 > code && git commit -qam r9 && git push -q origin publish-v1.0.0_1 )
 echo 9b > code; git commit -qam "private 9b"
-has "regex characters in the version: the open PR is seen" "GitHub's publish-v1.0.0+1 has changes" "$(pub)"
-eq "regex characters in the version: no second branch" "" "$(hub branch --list 'publish-v1.0.0+1-2')"
+has "regex characters in the version: the open PR is seen" "GitHub's publish-v1.0.0_1 has changes" "$(pub)"
+eq "regex characters in the version: no second branch" "" "$(hub branch --list 'publish-v1.0.0_1-2')"
 
 # a private revert to GitHub's code while the PR is open: the PR must not keep the reverted change
 pub --imported >/dev/null; merge refs/heads/public squash
@@ -233,6 +233,29 @@ has "a commit during the scan: the run goes on" "done ->" "$(MEANWHILE=1 pub)"
 eq "a commit during the scan: only the scanned one is published" 26 "$(hub show publish-0:code)"
 has "a commit during the scan: published by the next run" "done ->" "$(pub)"
 eq "a commit during the scan: then it is there" unscanned "$(hub show publish-0:code)"
+
+# --imported vouches only for the commits a refusal named
+merge refs/heads/public squash; pub >/dev/null
+web() { ( cd "$W/web" && git fetch -q && git checkout -q --detach origin/main && echo "$1" > "$2" && git add -A && git commit -qm "$1" && MERGE=1 git push -q origin HEAD:main ); }
+web A fileA; next 30
+has "--imported before any refusal: refused" "would undo them" "$(pub --imported)"
+echo A > fileA; git add fileA; git commit -qm "private import A"; web B fileB
+out=$(pub --imported)
+has "--imported, GitHub moved on since: refused" "would undo them" "$out"
+has "--imported, GitHub moved on since: names the new commit" "git diff $(hub rev-parse main) HEAD" "$out"
+eq "--imported, GitHub moved on since: nothing pushed" "" "$(hub branch --list publish-fix30)"
+echo B > fileB; git add fileB; git commit -qm "private import B"
+has "--imported, all of it brought here: goes ahead" "done ->" "$(pub --imported)"
+merge refs/heads/public squash
+
+# a version with a "/" next to a branch named like its first part
+next 31; pub >/dev/null; merge refs/heads/public squash
+echo 31a > code; git commit -qam "private 31a"; pub >/dev/null; rm -f "$W/open"   # takes publish-fix31-2
+echo 31b > code; git commit -qam "private 31b"; git tag -a fix31-2/sub -m x
+has "a slash in the version: published" "done ->" "$(pub)"
+eq "a slash in the version: its branch" "$(git rev-parse 'HEAD^{tree}')" "$(hub rev-parse 'publish-fix31-2_sub^{tree}')"
+n=$(created); echo 31c > code; git commit -qam "private 31c"; pub >/dev/null
+eq "a slash in the version: its PR is reused" "$n" "$(created)"
 
 eq "every gh call names the public repo" "" "$(cat "$W/listed" "$W/created" | grep -v -- '--repo pub/hub ')"
 
