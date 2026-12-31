@@ -64,6 +64,8 @@ AGENT_HOSTS_OPENCODE=(
 AGENT_HOSTS_KILO=(
   '^api\.kilo\.ai$'
   '^ai-gateway\.kilo\.ai$'
+  '^uts\.kiloapps\.io$'                   # kilo: its account service; asked first, before app.kilo.ai
+  '^app\.kilo\.ai$'                       # kilo: without these two every model fails with "Kilo Gateway is unavailable for this account"
   '^models\.dev$'
 )
 AGENT_HOSTS_AGY=(

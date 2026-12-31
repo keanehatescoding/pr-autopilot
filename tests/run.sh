@@ -2389,6 +2389,44 @@ eq "r6: egress restart does not signal PIDs reused from its pid files" "alive al
 
 has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg;" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 
+# ---- outages: account, network and provider errors never score a model (2026-12-16 to 12-31: all kilo models got 2) ----
+o_gate='{"type":"error","error":{"name":"UnknownError","data":{"message":"Model not found: kilo/m:free. Kilo Gateway is unavailable for this account. Check your account and try again."}}}'
+o_502='{"type":"error","error":{"name":"APIError","data":{"message":"[ScaleDown] error code: 502","statusCode":502,"isRetryable":true}}}'
+o_text='{"type":"text","part":{"text":"Network connection failed: error code: 502"}}'
+outage() ( f=$(mktemp); printf '%s\n' "$@" > "$f"; free_outage "$f"; rm -f "$f" )
+eq "outage: kilo's gateway refusing the account"  access   "$(outage '{"type":"error","error":{"data":{"message":"Unexpected server error."}}}' "$o_gate")"
+eq "outage: a provider's 502"                     provider "$(outage "$o_502" '{"type":"step_finish"}')"
+eq "outage: a lost connection"                    provider "$(outage '{"type":"error","error":{"name":"APIError","data":{"message":"Network connection failed","isRetryable":true}}}')"
+eq "outage: a model kilo can't see"               provider "$(outage '{"type":"error","error":{"data":{"message":"Model not found: kilo/m:free. Did you mean: kimi-code-plan-global?"}}}')"
+eq "outage: opencode's unavailable model"         provider "$(outage '{"type":"error","error":{"type":"provider.invalid-request","message":"Upstream request failed: Model is unavailable.","status":400}}')"
+eq "outage: opencode without a route"             provider "$(outage '{"type":"error","error":{"type":"provider.no-route","message":"Model unavailable: opencode/m"}}')"
+eq "outage: a run that went on after the error"   ""       "$(outage "$o_502" "$o_text")"
+eq "outage: the model's own words are no outage"  ""       "$(outage "$o_text")"
+eq "outage: a plain bad request is no outage"     ""       "$(outage '{"type":"error","error":{"name":"APIError","data":{"message":"Invalid tool schema","statusCode":400}}}')"
+eq "outage: a rate limit stays a rate limit"      ""       "$(outage '{"type":"error","error":{"name":"APIError","data":{"message":"temporarily rate-limited upstream","statusCode":429}}}')"
+# out_run <event> <tag> <spec...>: run_free on each spec -> its return codes, the cooled models and the alerts
+out_run() ( root=$(mktemp -d); STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; FREE_AGENTS=(kilo:a other:c); ev=$1 tag=$2; shift 2
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; fail() { :; }
+  list_free_models() { printf '%s\n' kilo:a kilo:b kilo:c other:c; }
+  notify() { echo "${4:-}" >> "$root/alerts"; }
+  free_step() { cat >/dev/null; [[ $1 == *:good ]] && ev='{"type":"text"}'; printf '%s\n' "$ev" > "$3"; return 1; }
+  free_result() { [[ $1 == */kilo-* && $(cat "$1") == '{"type":"text"}' ]] && echo '{}'; return 0; }
+  rcs=""; for s in "$@"; do echo p | run_free "$s" "$root" '{}' "$tag" >/dev/null 2>&1; rcs+="$?"; done
+  printf '%s|%s|%s' "$rcs" "$(command ls "$root/agentcool" 2>/dev/null | tr '\n' ' ')" "$(sort -u "$root/alerts" 2>/dev/null | tr '\n' ' ')"; rm -rf "$root" )
+eq "outage: a refused account isn't scored, rests all of kilo, and alerts" "3|kilo_a kilo_b kilo_c |agent-down kilo " "$(out_run "$o_gate" trial-easy kilo:a)"
+eq "outage: one model's 502 isn't scored and rests only that model"         "3|kilo_b |"                                "$(out_run "$o_502" trial-easy kilo:b)"
+eq "outage: three models down is the agent's problem: alert"                "333|kilo_a kilo_b kilo_c |agent-down kilo " "$(out_run "$o_502" trial-easy kilo:a kilo:b kilo:c)"
+eq "outage: a good run in between clears the count"                         "3303|kilo_a kilo_b kilo_c |"               "$(out_run "$o_502" trial-easy kilo:a kilo:b kilo:good kilo:c)"
+eq "outage: a trial the model itself failed is still scored"                "1||"                                       "$(out_run '{"type":"text","x":1}' trial-easy kilo:a)"
+eq "outage: real work still counts the attempt, and a refused account alerts" "1 agent-down kilo" \
+   "$(r=$(out_run "$o_gate" fix-x kilo:a); echo "${r%%|*} $(grep -o 'agent-down kilo' <<<"$r")")"
+o_cool() ( STATE=$(mktemp -d); FREE_AGENTS=(kilo:a); list_free_models() { :; }; mkdir -p "$STATE/agentcool"; echo 9999999999 > "$(cool_file kilo:a)"
+  free_cool_outage kilo:a access; cat "$(cool_file kilo:a)"; rm -rf "$STATE" )
+eq "outage: a longer cooldown is not shortened" "9999999999" "$(o_cool)"
+o_keep() ( MODEL_TRIALS=$W/outage.json; echo '{"kilo:m":{"score":97,"pass":true}}' > "$MODEL_TRIALS"
+  trial_task() { return 3; }; log() { :; }; command() { return 0; }; trial_model kilo:m; echo "$? $(jq -r '."kilo:m".score' "$MODEL_TRIALS")" )
+eq "outage: the model keeps its old score" "3 97" "$(o_keep)"
+
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
 (( ${#FAILS[@]} == 0 ))
