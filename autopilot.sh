@@ -1544,7 +1544,7 @@ run_free() {
   fi
   [[ -n $limited ]] && (( limited > wait )) && wait=$limited
   if [[ -z $res ]]; then
-    local down=""; [[ -z $limited ]] && (( rc != STUCK_RC )) && down=$(free_outage "$out")
+    local down=""; (( rc != STUCK_RC )) && down=$(free_outage "$out")   # even after a 429: the run may have gone on and ended on an outage
     [[ -n $down ]] && free_note_outage "$spec" "$down"
     # a refused account rests all of the agent's models after real work too, or the next attempt goes to
     # another of them; the selftest leaves cooldowns as they were
@@ -1552,7 +1552,7 @@ run_free() {
     if [[ -n $down && $tag == trial* ]]; then   # nothing to score: the model never got to work
       free_cool_outage "$spec" "$down"
       log "  $agent ($model) could not be reached ($([[ $down == access ]] && echo "account or network: all $agent models wait" || echo "provider or network error")); not the model's fault, retried in ${FREE_COOLDOWN_MIN}m"
-      return 3
+      [[ -z $limited ]] && return 3   # else the rate limit's wait, often longer, is set below, and that returns 3 too
     fi
     # a missed trial is scored, not a sign the model is down: only a rate limit takes it out of use
     # (2026-11-09: kilo-auto, ranked first, sat out real fixes for an hour after its hard trial)

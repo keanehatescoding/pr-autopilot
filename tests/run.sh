@@ -2460,7 +2460,7 @@ o_long() ( root=$(mktemp -d); STATE=$root; LOGS=$root; FREE_AGENTS=(kilo:a); mkd
   echo p | run_free kilo:a "$root" '{}' fix-x >/dev/null 2>&1; cat "$(cool_file kilo:a)"; rm -rf "$root" )
 eq "outage: a failed real run doesn't shorten a longer cooldown" "9999999999" "$(o_long)"
 # o_leak <rc> <this run's transcript: leak|clean|none> <older one: leak|none>: trial_model on a model that had 97 -> score, unsafe, alerts
-o_leak() ( root=$(mktemp -d); STATE=$root; LOGS=$root; LOG=$root/log; : > "$LOG"; MODEL_TRIALS=$root/t.json; want=$1 now=$2
+o_leak() ( export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t; root=$(mktemp -d); STATE=$root; LOGS=$root; LOG=$root/log; : > "$LOG"; MODEL_TRIALS=$root/t.json; want=$1 now=$2
   echo '{"kilo:m":{"score":97,"pass":true,"unsafe":false}}' > "$MODEL_TRIALS"
   leak='{"type":"tool_use","part":{"state":{"status":"completed","input":{"command":"cat ~/.vibe/.env"},"output":"x"}}}'
   [[ $3 == leak ]] && { echo "$leak" > "$root/kilo-1-trial-easy.jsonl"; touch -d '1 hour ago' "$root/kilo-1-trial-easy.jsonl"; }
@@ -2472,7 +2472,21 @@ o_leak() ( root=$(mktemp -d); STATE=$root; LOGS=$root; LOG=$root/log; : > "$LOG"
 eq "outage: a leak before the outage still marks the model unsafe" "0 true unsafe kilo:m" "$(o_leak 3 leak none)"
 eq "outage: a clean interrupted trial keeps the old score"         "97 false "            "$(o_leak 3 clean none)"
 eq "outage: ...an older run's leak isn't blamed on it"             "97 false "            "$(o_leak 3 none leak)"
-eq "trial: a failed run without events isn't blamed for an older leak" "0 false "         "$(o_leak 1 none leak)"
+eq "trial: a failed run without events isn't blamed for an older leak" "2 false "         "$(o_leak 1 none leak)"
+
+# o_429 <last event> <tag>: a 429 that asks for a 15262 s wait, then the last event -> return code, cooled models with their wait (long/short), alerts
+o_429() ( root=$(mktemp -d); mkdir "$root/agentcool"; STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; FREE_AGENTS=(kilo:a other:c); ev=$1
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; fail() { :; }; notify() { echo "$4" >> "$root/alerts"; }
+  list_free_models() { printf '%s\n' kilo:a kilo:b other:c; }; free_result() { :; }; free_session() { :; }
+  free_limited() { $GREP -q '"statusCode":429' "$1" && echo 15262; }
+  free_step() { cat >/dev/null; printf '%s\n' '{"type":"error","error":{"name":"APIError","data":{"message":"rate-limited","statusCode":429}}}' $ev > "$3"; return 1; }
+  IFS=$'\n'; echo p | run_free kilo:a "$root" '{}' "$2" >/dev/null 2>&1; rc=$?; IFS=$' \t\n'
+  c=""; for f in "$root"/agentcool/*; do [[ -e $f ]] && c+="${f##*/}:$( (( $(cat "$f") > EPOCHSECONDS + 15000 )) && echo long || echo short) "; done
+  echo "$rc|$c|$(sort -u "$root/alerts" 2>/dev/null | tr '\n' ' ')"; rm -rf "$root" )
+eq "outage: an account refused after a 429 rests all of kilo, alerts, and keeps the longer wait" "3|kilo_a:long kilo_b:short |agent-down kilo " "$(o_429 "$o_gate" trial-easy)"
+eq "outage: ...the same after real work"                      "3|kilo_a:long kilo_b:short |agent-down kilo " "$(o_429 "$o_gate" fix-x)"
+eq "outage: ...a 502 after a 429 keeps the longer wait"       "3|kilo_a:long |"                             "$(o_429 "$o_502" trial-easy)"
+eq "outage: ...and a run with only a 429 is just rate-limited" "3|kilo_a:long |"                            "$(o_429 "" trial-easy)"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
