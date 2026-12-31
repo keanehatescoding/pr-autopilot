@@ -2426,6 +2426,31 @@ eq "outage: a longer cooldown is not shortened" "9999999999" "$(o_cool)"
 o_keep() ( MODEL_TRIALS=$W/outage.json; echo '{"kilo:m":{"score":97,"pass":true}}' > "$MODEL_TRIALS"
   trial_task() { return 3; }; log() { :; }; command() { return 0; }; trial_model kilo:m; echo "$? $(jq -r '."kilo:m".score' "$MODEL_TRIALS")" )
 eq "outage: the model keeps its old score" "3 97" "$(o_keep)"
+# o_nudge <tag>: one tool call, then a 502; the follow-up would return a result -> return code, printed result, calls made
+o_nudge() ( root=$(mktemp -d); STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; FREE_AGENTS=(kilo:a)
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; fail() { :; }; notify() { :; }; list_free_models() { :; }
+  free_tools() { echo t; }; free_session() { echo s1; }
+  free_step() { cat >/dev/null; echo x >> "$root/calls"; if [[ -n ${5:-} ]]; then echo '{"type":"text"}'; else printf '%s\n' "$o_502"; fi >> "$3"; }
+  free_result() { [[ $(tail -n 1 "$1") == '{"type":"text"}' ]] && echo '{"fixed":false}'; return 0; }
+  r=$(echo p | run_free kilo:a "$root" '{}' "$1" 2>/dev/null); echo "$?|$r|$(wc -l < "$root/calls")"; rm -rf "$root" )
+eq "outage: an interrupted trial isn't asked for its result, so it isn't graded" "3||1"              "$(o_nudge trial-easy)"
+eq "outage: interrupted real work is still asked for its result"                 '0|{"fixed":false}|2' "$(o_nudge fix-x)"
+# o_turns: idle ticks 20 min apart with a 60 min cooldown; a-d can't be reached, e works
+o_turns() ( MODEL_TRIALS=$W/turns.json; echo '{"kilo:a":{"score":7,"pass":false,"at":1,"v":2}}' > "$MODEL_TRIALS"; rm -f "$MODEL_TRIALS.missed"
+  FREE_LISTED=(); list_free_models() { printf '%s\n' kilo:a kilo:b kilo:c kilo:d kilo:e; }
+  log() { :; }; notify() { :; }; command() { return 0; }; agy_trial_room() { return 0; }; declare -A cool
+  trial_task() { [[ $1 == kilo:e ]] || return 3; TT_PASS=true TT_SECS=1 TT_LEAK="" TT_EV="" TT_JSON=1 TT_SCORE=90; }
+  unset EPOCHSECONDS; EPOCHSECONDS=1000000; seq=""
+  for i in 1 2 3 4 5 6 7 8 9; do
+    while read -r s; do (( ${cool[$s]:-0} <= EPOCHSECONDS )) || continue
+      trial_model "$s" || cool[$s]=$(( EPOCHSECONDS + 3600 )); seq+=${s#*:}; break; done < <(trial_candidates)
+    EPOCHSECONDS=$(( EPOCHSECONDS + 1200 )); done
+  echo "$seq $(jq -c '[."kilo:a".score, ."kilo:e".score]' "$MODEL_TRIALS")" )
+eq "outage: unreachable models don't hold up the others' trials" "abcdeabcd [7,90]" "$(o_turns)"
+o_missed() ( MODEL_TRIALS=$W/missed.json; echo '{}' > "$MODEL_TRIALS"; echo 'broken' > "$MODEL_TRIALS.missed"
+  FREE_LISTED=(); list_free_models() { printf '%s\n' kilo:a kilo:b; }; printf '%s;' "$(trial_candidates | tr '\n' ' ')"
+  trial_missed kilo:a 5; printf '%s;' "$(trial_candidates | tr '\n' ' ')"; trial_missed kilo:a null; cat "$MODEL_TRIALS.missed" )
+eq "outage: a damaged note is ignored, and a score clears the note" "kilo:a kilo:b ;kilo:b kilo:a ;{}" "$(o_missed)"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done

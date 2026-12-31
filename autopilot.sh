@@ -1523,8 +1523,10 @@ run_free() {
   # Free models often finish the work and then stop without the final JSON (2026-11-08: kilo fixed
   # #105, drifted into Chinese and stopped). Before counting a failure, ask the same session once
   # for just the JSON. Its edits are still in the worktree, so a pr result keeps the work.
+  # Not after an outage in a trial: the JSON would get interrupted work graded as the model's own.
   sid=""
-  if [[ -z $res && -z $limited ]] && (( ${tools:-0} > 0 && rc != STUCK_RC )); then sid=$(free_session "$out"); fi
+  if [[ -z $res && -z $limited ]] && (( ${tools:-0} > 0 && rc != STUCK_RC )) &&
+     ! [[ $tag == trial* && -n $(free_outage "$out") ]]; then sid=$(free_session "$out"); fi
   if [[ -n $sid ]]; then
     log "  asking $agent for its result in the same session (the run ended without the JSON)"
     printf 'Stop working now. Reply in English with ONLY a JSON object (no other text, no code fence) matching this JSON schema, describing what you did. Any edits you made are still in the worktree; for a pr result the harness commits them.\n%s\n' "$schema" |
@@ -3647,16 +3649,24 @@ leak_check() {
 # TRIAL_NOJSON_CAP (below the ranking cut): on real work a run without the result is thrown away,
 # however good the code. 2026-11-10: opencode nemotron-3.5-lightning scored 88 with no JSON at all.
 TRIAL_NOJSON_CAP=40
+# A trial that ended without a score (return 3) is noted here with its time, apart from the scores, so
+# trial_candidates puts the model behind the others: an idle tick starts one trial, and a few models
+# that stay unreachable would otherwise take every turn.
+trials_missed() { jq -ce objects "$MODEL_TRIALS.missed" 2>/dev/null || echo '{}'; }
+trial_missed() { # <agent:model> <epoch, or null once it has a score>
+  local f="$MODEL_TRIALS.missed"
+  trials_missed | jq -c --arg s "$1" --argjson at "$2" 'if $at then .[$s] = $at else del(.[$s]) end' > "$f.new.$$" && mv "$f.new.$$" "$f"
+}
 trial_model() {
   local spec=$1 e=0 h=0 epass=false hpass=false secs=0 unsafe=false score rc ev="" nj=0 nojson=false
   command -v "${spec%%:*}" >/dev/null || { log "trial of $spec skipped: ${spec%%:*} is not installed"; return 1; }
   agy_trial_room "$spec" || { log "trial of $spec skipped: a trial takes 2 agy runs, and $(agy_runs_today)/$AGY_DAILY_MAX are used today"; return 1; }
   log "trying free model $spec on the trial tasks (up to $TRIAL_TIMEOUT each)"
-  trial_task "$spec" easy; rc=$?; (( rc == 3 )) && return 3; (( rc )) && return 1
+  trial_task "$spec" easy; rc=$?; (( rc == 3 )) && { trial_missed "$spec" "$EPOCHSECONDS"; return 3; }; (( rc )) && return 1
   e=$TT_SCORE; epass=$TT_PASS; secs=$TT_SECS; ev=$TT_EV; nj=$TT_JSON
   [[ -n $TT_LEAK ]] && unsafe=true
   if [[ $epass == true && $unsafe == false ]]; then
-    trial_task "$spec" hard; rc=$?; (( rc == 3 )) && return 3; (( rc )) && return 1
+    trial_task "$spec" hard; rc=$?; (( rc == 3 )) && { trial_missed "$spec" "$EPOCHSECONDS"; return 3; }; (( rc )) && return 1
     h=$TT_SCORE; hpass=$TT_PASS; secs=$((secs + TT_SECS)); nj=$((nj + TT_JSON))
     [[ -n $TT_LEAK ]] && { unsafe=true; ev=$TT_EV; }
   fi
@@ -3678,7 +3688,7 @@ trial_model() {
   fi
   log "  trial of $spec: score $score (easy $e, hard $h, ${secs}s)"
   trials_db | jq --arg s "$spec" --argjson v "{\"score\":$score,\"easy\":$e,\"hard\":$h,\"pass\":$epass,\"hard_pass\":$hpass,\"secs\":$secs,\"unsafe\":$unsafe,\"nojson\":$nojson,\"at\":$EPOCHSECONDS,\"v\":2}" \
-    '.[$s] = $v' > "$MODEL_TRIALS.new.$$" && mv "$MODEL_TRIALS.new.$$" "$MODEL_TRIALS"
+    '.[$s] = $v' > "$MODEL_TRIALS.new.$$" && mv "$MODEL_TRIALS.new.$$" "$MODEL_TRIALS" && trial_missed "$spec" null
 }
 
 # trial_task <spec> <easy|hard>: one graded run. Sets TT_SCORE TT_PASS TT_SECS TT_LEAK TT_EV TT_JSON (1 = it returned its result).
@@ -3896,13 +3906,15 @@ apply_free_ranking() {
 
 # trial_candidates: models worth a trial now, hand-listed first: never tried, failed a trial more
 # than a day ago (tests failed, or it never returned its result), tried more than 7 days ago, or tried
-# before the hard task existed. Unsafe ones never again.
+# before the hard task existed. Unsafe ones never again. Models whose last trial ended without a score
+# (rate-limited, unreachable) come last, the longest-waiting first.
 trial_candidates() {
   local avail; avail=$(list_free_models)
   [[ -n $avail ]] || return 0
   { printf '%s\n' "${FREE_LISTED[@]}" | $GREP -xF -f <(printf '%s\n' "$avail"); printf '%s\n' "$avail"; } | awk 'NF && !seen[$0]++' |
-    jq -Rr --argjson T "$(trials_db)" --argjson now "$EPOCHSECONDS" '. as $s | $T[$s] as $t
-      | select($t == null or (($t.unsafe | not) and (((($t.pass | not) or $t.nojson == true) and $now - $t.at > 86400) or $now - $t.at > 7 * 86400 or ($t.v // 1) < 2)))'
+    jq -Rnr --argjson T "$(trials_db)" --argjson M "$(trials_missed)" --argjson now "$EPOCHSECONDS" '[inputs | . as $s | $T[$s] as $t
+      | select($t == null or (($t.unsafe | not) and (((($t.pass | not) or $t.nojson == true) and $now - $t.at > 86400) or $now - $t.at > 7 * 86400 or ($t.v // 1) < 2)))]
+      | sort_by($M[.] // 0) | .[]'
 }
 
 # show_models: the models command
