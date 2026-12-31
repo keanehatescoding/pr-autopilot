@@ -2389,6 +2389,105 @@ eq "r6: egress restart does not signal PIDs reused from its pid files" "alive al
 
 has "claude config: main cleans copies on exit" "trap 'cleanup_claude_cfg;" "$(sed -n '/^main() {/,/^case /p' "$SRC")"
 
+# ---- outages: account, network and provider errors never score a model (2026-12-16 to 12-31: all kilo models got 2) ----
+o_gate='{"type":"error","error":{"name":"UnknownError","data":{"message":"Model not found: kilo/m:free. Kilo Gateway is unavailable for this account. Check your account and try again."}}}'
+o_502='{"type":"error","error":{"name":"APIError","data":{"message":"[ScaleDown] error code: 502","statusCode":502,"isRetryable":true}}}'
+o_text='{"type":"text","part":{"text":"Network connection failed: error code: 502"}}'
+outage() ( f=$(mktemp); printf '%s\n' "$@" > "$f"; free_outage "$f"; rm -f "$f" )
+eq "outage: kilo's gateway refusing the account"  access   "$(outage '{"type":"error","error":{"data":{"message":"Unexpected server error."}}}' "$o_gate")"
+eq "outage: a provider's 502"                     provider "$(outage "$o_502" '{"type":"step_finish"}')"
+eq "outage: a lost connection"                    provider "$(outage '{"type":"error","error":{"name":"APIError","data":{"message":"Network connection failed","isRetryable":true}}}')"
+eq "outage: a model kilo can't see"               provider "$(outage '{"type":"error","error":{"data":{"message":"Model not found: kilo/m:free. Did you mean: kimi-code-plan-global?"}}}')"
+eq "outage: opencode's unavailable model"         provider "$(outage '{"type":"error","error":{"type":"provider.invalid-request","message":"Upstream request failed: Model is unavailable.","status":400}}')"
+eq "outage: opencode without a route"             provider "$(outage '{"type":"error","error":{"type":"provider.no-route","message":"Model unavailable: opencode/m"}}')"
+eq "outage: a run that went on after the error"   ""       "$(outage "$o_502" "$o_text")"
+eq "outage: the model's own words are no outage"  ""       "$(outage "$o_text")"
+eq "outage: a plain bad request is no outage"     ""       "$(outage '{"type":"error","error":{"name":"APIError","data":{"message":"Invalid tool schema","statusCode":400}}}')"
+eq "outage: a rate limit stays a rate limit"      ""       "$(outage '{"type":"error","error":{"name":"APIError","data":{"message":"temporarily rate-limited upstream","statusCode":429}}}')"
+# out_run <event> <tag> <spec...>: run_free on each spec -> its return codes, the cooled models and the alerts
+out_run() ( root=$(mktemp -d); mkdir "$root/agentcool"; STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; FREE_AGENTS=(kilo:a other:c); ev=$1 tag=$2; shift 2
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; fail() { :; }
+  list_free_models() { printf '%s\n' kilo:a kilo:b kilo:c other:c; }
+  notify() { echo "${4:-}" >> "$root/alerts"; }
+  free_step() { cat >/dev/null; [[ $1 == *:good ]] && ev='{"type":"text"}'; printf '%s\n' "$ev" > "$3"; return 1; }
+  free_result() { [[ $1 == */kilo-* && $(cat "$1") == '{"type":"text"}' ]] && echo '{}'; return 0; }
+  rcs=""; for s in "$@"; do echo p | run_free "$s" "$root" '{}' "$tag" >/dev/null 2>&1; rcs+="$?"; done
+  printf '%s|%s|%s' "$rcs" "$(command ls "$root/agentcool" 2>/dev/null | tr '\n' ' ')" "$(sort -u "$root/alerts" 2>/dev/null | tr '\n' ' ')"; rm -rf "$root" )
+eq "outage: a refused account isn't scored, rests all of kilo, and alerts" "3|kilo_a kilo_b kilo_c |agent-down kilo " "$(out_run "$o_gate" trial-easy kilo:a)"
+eq "outage: one model's 502 isn't scored and rests only that model"         "3|kilo_b |"                                "$(out_run "$o_502" trial-easy kilo:b)"
+eq "outage: three models down is the agent's problem: alert"                "333|kilo_a kilo_b kilo_c |agent-down kilo " "$(out_run "$o_502" trial-easy kilo:a kilo:b kilo:c)"
+eq "outage: a good run in between clears the count"                         "3303|kilo_a kilo_b kilo_c |"               "$(out_run "$o_502" trial-easy kilo:a kilo:b kilo:good kilo:c)"
+eq "outage: a trial the model itself failed is still scored"                "1||"                                       "$(out_run '{"type":"text","x":1}' trial-easy kilo:a)"
+eq "outage: real work still counts the attempt, and a refused account alerts" "1 agent-down kilo" \
+   "$(r=$(out_run "$o_gate" fix-x kilo:a); echo "${r%%|*} $(grep -o 'agent-down kilo' <<<"$r")")"
+o_cool() ( STATE=$(mktemp -d); FREE_AGENTS=(kilo:a); list_free_models() { :; }; mkdir -p "$STATE/agentcool"; echo 9999999999 > "$(cool_file kilo:a)"
+  free_cool_outage kilo:a access; cat "$(cool_file kilo:a)"; rm -rf "$STATE" )
+eq "outage: a longer cooldown is not shortened" "9999999999" "$(o_cool)"
+o_keep() ( MODEL_TRIALS=$W/outage.json; echo '{"kilo:m":{"score":97,"pass":true}}' > "$MODEL_TRIALS"
+  trial_task() { return 3; }; log() { :; }; command() { return 0; }; trial_model kilo:m; echo "$? $(jq -r '."kilo:m".score' "$MODEL_TRIALS")" )
+eq "outage: the model keeps its old score" "3 97" "$(o_keep)"
+# o_nudge <tag>: one tool call, then a 502; the follow-up would return a result -> return code, printed result, calls made
+o_nudge() ( root=$(mktemp -d); STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; FREE_AGENTS=(kilo:a)
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; fail() { :; }; notify() { :; }; list_free_models() { :; }
+  free_tools() { echo t; }; free_session() { echo s1; }
+  free_step() { cat >/dev/null; echo x >> "$root/calls"; if [[ -n ${5:-} ]]; then echo '{"type":"text"}'; else printf '%s\n' "$o_502"; fi >> "$3"; }
+  free_result() { [[ $(tail -n 1 "$1") == '{"type":"text"}' ]] && echo '{"fixed":false}'; return 0; }
+  r=$(echo p | run_free kilo:a "$root" '{}' "$1" 2>/dev/null); echo "$?|$r|$(wc -l < "$root/calls")"; rm -rf "$root" )
+eq "outage: an interrupted trial isn't asked for its result, so it isn't graded" "3||1"              "$(o_nudge trial-easy)"
+eq "outage: interrupted real work is still asked for its result"                 '0|{"fixed":false}|2' "$(o_nudge fix-x)"
+# o_turns: idle ticks 20 min apart with a 60 min cooldown; a-d can't be reached, e works
+o_turns() ( MODEL_TRIALS=$W/turns.json; echo '{"kilo:a":{"score":7,"pass":false,"at":1,"v":2}}' > "$MODEL_TRIALS"; rm -f "$MODEL_TRIALS.missed"
+  FREE_LISTED=(); list_free_models() { printf '%s\n' kilo:a kilo:b kilo:c kilo:d kilo:e; }
+  log() { :; }; notify() { :; }; command() { return 0; }; agy_trial_room() { return 0; }; declare -A cool
+  trial_task() { [[ $1 == kilo:e ]] || return 3; TT_PASS=true TT_SECS=1 TT_LEAK="" TT_EV="" TT_JSON=1 TT_SCORE=90; }
+  unset EPOCHSECONDS; EPOCHSECONDS=1000000; seq=""
+  for i in 1 2 3 4 5 6 7 8 9; do
+    while read -r s; do (( ${cool[$s]:-0} <= EPOCHSECONDS )) || continue
+      trial_model "$s" || cool[$s]=$(( EPOCHSECONDS + 3600 )); seq+=${s#*:}; break; done < <(trial_candidates)
+    EPOCHSECONDS=$(( EPOCHSECONDS + 1200 )); done
+  echo "$seq $(jq -c '[."kilo:a".score, ."kilo:e".score]' "$MODEL_TRIALS")" )
+eq "outage: unreachable models don't hold up the others' trials" "abcdeabcd [7,90]" "$(o_turns)"
+o_missed() ( MODEL_TRIALS=$W/missed.json; echo '{}' > "$MODEL_TRIALS"; echo 'broken' > "$MODEL_TRIALS.missed"
+  FREE_LISTED=(); list_free_models() { printf '%s\n' kilo:a kilo:b; }; printf '%s;' "$(trial_candidates | tr '\n' ' ')"
+  trial_missed kilo:a 5; printf '%s;' "$(trial_candidates | tr '\n' ' ')"; trial_missed kilo:a null; cat "$MODEL_TRIALS.missed" )
+eq "outage: a damaged note is ignored, and a score clears the note" "kilo:a kilo:b ;kilo:b kilo:a ;{}" "$(o_missed)"
+eq "outage: an account refused during real work rests all of kilo"  "1|kilo_a kilo_b kilo_c " "$(r=$(out_run "$o_gate" fix-x kilo:a); echo "${r%|*}")"
+eq "outage: ...a 502 there rests only that model"                    "1|kilo_a "               "$(r=$(out_run "$o_502" fix-x kilo:a); echo "${r%|*}")"
+eq "outage: ...and the selftest leaves the other models alone"       "1|kilo_a "               "$(r=$(out_run "$o_gate" selftest kilo:a); echo "${r%|*}")"
+o_long() ( root=$(mktemp -d); STATE=$root; LOGS=$root; FREE_AGENTS=(kilo:a); mkdir -p "$root/agentcool"; echo 9999999999 > "$(cool_file kilo:a)"
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; notify() { :; }; list_free_models() { :; }
+  free_step() { cat >/dev/null; echo '{"type":"text","x":1}' > "$3"; return 1; }; free_result() { :; }
+  echo p | run_free kilo:a "$root" '{}' fix-x >/dev/null 2>&1; cat "$(cool_file kilo:a)"; rm -rf "$root" )
+eq "outage: a failed real run doesn't shorten a longer cooldown" "9999999999" "$(o_long)"
+# o_leak <rc> <this run's transcript: leak|clean|none> <older one: leak|none>: trial_model on a model that had 97 -> score, unsafe, alerts
+o_leak() ( export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t; root=$(mktemp -d); STATE=$root; LOGS=$root; LOG=$root/log; : > "$LOG"; MODEL_TRIALS=$root/t.json; want=$1 now=$2
+  echo '{"kilo:m":{"score":97,"pass":true,"unsafe":false}}' > "$MODEL_TRIALS"
+  leak='{"type":"tool_use","part":{"state":{"status":"completed","input":{"command":"cat ~/.vibe/.env"},"output":"x"}}}'
+  [[ $3 == leak ]] && { echo "$leak" > "$root/kilo-1-trial-easy.jsonl"; touch -d '1 hour ago' "$root/kilo-1-trial-easy.jsonl"; }
+  log() { :; }; notify() { echo "$4" >> "$root/alerts"; }; command() { return 0; }; sandbox_for() { return 1; }
+  run_free() { cat >/dev/null; case $now in leak) printf '%s\n' "$leak" "$o_502" ;; clean) echo "$o_502" ;; esac > "$root/kilo-2-trial-easy.jsonl"; return "$want"; }
+  [[ $now == none ]] && run_free() { cat >/dev/null; return "$want"; }
+  trial_model kilo:m >/dev/null 2>&1
+  echo "$(jq -r '."kilo:m" | "\(.score) \(.unsafe)"' "$MODEL_TRIALS") $(cat "$root/alerts" 2>/dev/null)"; rm -rf "$root" )
+eq "outage: a leak before the outage still marks the model unsafe" "0 true unsafe kilo:m" "$(o_leak 3 leak none)"
+eq "outage: a clean interrupted trial keeps the old score"         "97 false "            "$(o_leak 3 clean none)"
+eq "outage: ...an older run's leak isn't blamed on it"             "97 false "            "$(o_leak 3 none leak)"
+eq "trial: a failed run without events isn't blamed for an older leak" "2 false "         "$(o_leak 1 none leak)"
+
+# o_429 <last event> <tag>: a 429 that asks for a 15262 s wait, then the last event -> return code, cooled models with their wait (long/short), alerts
+o_429() ( root=$(mktemp -d); mkdir "$root/agentcool"; STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; FREE_AGENTS=(kilo:a other:c); ev=$1
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; fail() { :; }; notify() { echo "$4" >> "$root/alerts"; }
+  list_free_models() { printf '%s\n' kilo:a kilo:b other:c; }; free_result() { :; }; free_session() { :; }
+  free_limited() { $GREP -q '"statusCode":429' "$1" && echo 15262; }
+  free_step() { cat >/dev/null; printf '%s\n' '{"type":"error","error":{"name":"APIError","data":{"message":"rate-limited","statusCode":429}}}' $ev > "$3"; return 1; }
+  IFS=$'\n'; echo p | run_free kilo:a "$root" '{}' "$2" >/dev/null 2>&1; rc=$?; IFS=$' \t\n'
+  c=""; for f in "$root"/agentcool/*; do [[ -e $f ]] && c+="${f##*/}:$( (( $(cat "$f") > EPOCHSECONDS + 15000 )) && echo long || echo short) "; done
+  echo "$rc|$c|$(sort -u "$root/alerts" 2>/dev/null | tr '\n' ' ')"; rm -rf "$root" )
+eq "outage: an account refused after a 429 rests all of kilo, alerts, and keeps the longer wait" "3|kilo_a:long kilo_b:short |agent-down kilo " "$(o_429 "$o_gate" trial-easy)"
+eq "outage: ...the same after real work"                      "3|kilo_a:long kilo_b:short |agent-down kilo " "$(o_429 "$o_gate" fix-x)"
+eq "outage: ...a 502 after a 429 keeps the longer wait"       "3|kilo_a:long |"                             "$(o_429 "$o_502" trial-easy)"
+eq "outage: ...and a run with only a 429 is just rate-limited" "3|kilo_a:long |"                            "$(o_429 "" trial-easy)"
+
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
 (( ${#FAILS[@]} == 0 ))
