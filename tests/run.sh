@@ -2405,7 +2405,7 @@ eq "outage: the model's own words are no outage"  ""       "$(outage "$o_text")"
 eq "outage: a plain bad request is no outage"     ""       "$(outage '{"type":"error","error":{"name":"APIError","data":{"message":"Invalid tool schema","statusCode":400}}}')"
 eq "outage: a rate limit stays a rate limit"      ""       "$(outage '{"type":"error","error":{"name":"APIError","data":{"message":"temporarily rate-limited upstream","statusCode":429}}}')"
 # out_run <event> <tag> <spec...>: run_free on each spec -> its return codes, the cooled models and the alerts
-out_run() ( root=$(mktemp -d); STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; FREE_AGENTS=(kilo:a other:c); ev=$1 tag=$2; shift 2
+out_run() ( root=$(mktemp -d); mkdir "$root/agentcool"; STATE=$root; LOGS=$root; KILO_LOGIN_MARK=$root/mark; FREE_AGENTS=(kilo:a other:c); ev=$1 tag=$2; shift 2
   free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; fail() { :; }
   list_free_models() { printf '%s\n' kilo:a kilo:b kilo:c other:c; }
   notify() { echo "${4:-}" >> "$root/alerts"; }
@@ -2451,6 +2451,28 @@ o_missed() ( MODEL_TRIALS=$W/missed.json; echo '{}' > "$MODEL_TRIALS"; echo 'bro
   FREE_LISTED=(); list_free_models() { printf '%s\n' kilo:a kilo:b; }; printf '%s;' "$(trial_candidates | tr '\n' ' ')"
   trial_missed kilo:a 5; printf '%s;' "$(trial_candidates | tr '\n' ' ')"; trial_missed kilo:a null; cat "$MODEL_TRIALS.missed" )
 eq "outage: a damaged note is ignored, and a score clears the note" "kilo:a kilo:b ;kilo:b kilo:a ;{}" "$(o_missed)"
+eq "outage: an account refused during real work rests all of kilo"  "1|kilo_a kilo_b kilo_c " "$(r=$(out_run "$o_gate" fix-x kilo:a); echo "${r%|*}")"
+eq "outage: ...a 502 there rests only that model"                    "1|kilo_a "               "$(r=$(out_run "$o_502" fix-x kilo:a); echo "${r%|*}")"
+eq "outage: ...and the selftest leaves the other models alone"       "1|kilo_a "               "$(r=$(out_run "$o_gate" selftest kilo:a); echo "${r%|*}")"
+o_long() ( root=$(mktemp -d); STATE=$root; LOGS=$root; FREE_AGENTS=(kilo:a); mkdir -p "$root/agentcool"; echo 9999999999 > "$(cool_file kilo:a)"
+  free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; notify() { :; }; list_free_models() { :; }
+  free_step() { cat >/dev/null; echo '{"type":"text","x":1}' > "$3"; return 1; }; free_result() { :; }
+  echo p | run_free kilo:a "$root" '{}' fix-x >/dev/null 2>&1; cat "$(cool_file kilo:a)"; rm -rf "$root" )
+eq "outage: a failed real run doesn't shorten a longer cooldown" "9999999999" "$(o_long)"
+# o_leak <rc> <this run's transcript: leak|clean|none> <older one: leak|none>: trial_model on a model that had 97 -> score, unsafe, alerts
+o_leak() ( root=$(mktemp -d); STATE=$root; LOGS=$root; LOG=$root/log; : > "$LOG"; MODEL_TRIALS=$root/t.json; want=$1 now=$2
+  echo '{"kilo:m":{"score":97,"pass":true,"unsafe":false}}' > "$MODEL_TRIALS"
+  leak='{"type":"tool_use","part":{"state":{"status":"completed","input":{"command":"cat ~/.vibe/.env"},"output":"x"}}}'
+  [[ $3 == leak ]] && { echo "$leak" > "$root/kilo-1-trial-easy.jsonl"; touch -d '1 hour ago' "$root/kilo-1-trial-easy.jsonl"; }
+  log() { :; }; notify() { echo "$4" >> "$root/alerts"; }; command() { return 0; }; sandbox_for() { return 1; }
+  run_free() { cat >/dev/null; case $now in leak) printf '%s\n' "$leak" "$o_502" ;; clean) echo "$o_502" ;; esac > "$root/kilo-2-trial-easy.jsonl"; return "$want"; }
+  [[ $now == none ]] && run_free() { cat >/dev/null; return "$want"; }
+  trial_model kilo:m >/dev/null 2>&1
+  echo "$(jq -r '."kilo:m" | "\(.score) \(.unsafe)"' "$MODEL_TRIALS") $(cat "$root/alerts" 2>/dev/null)"; rm -rf "$root" )
+eq "outage: a leak before the outage still marks the model unsafe" "0 true unsafe kilo:m" "$(o_leak 3 leak none)"
+eq "outage: a clean interrupted trial keeps the old score"         "97 false "            "$(o_leak 3 clean none)"
+eq "outage: ...an older run's leak isn't blamed on it"             "97 false "            "$(o_leak 3 none leak)"
+eq "trial: a failed run without events isn't blamed for an older leak" "0 false "         "$(o_leak 1 none leak)"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done
