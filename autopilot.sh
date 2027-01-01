@@ -2137,8 +2137,10 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
     | select(.name | test("coderabbit";"i") | not)] as $checks |
    [.reviews.nodes[] | select(.author.login | iscr)] as $crr |
    [.comments.nodes[] | select(.author.login | iscr)] as $crall |
-   # rate-limit notices ("Review limit reached", "Review rate limited") are not reviews
-   [$crall[] | select(.body | test("Review limit reached|[Rr]eview rate limited|rate limited by coderabbit") | not)] as $crc |
+   # rate-limit notices ("Review limit reached", "Review rate limited") are not reviews, nor is the
+   # summary while a review still runs: it already names the range it is working on (2027-01-01:
+   # aur-manager#18 was parked as a dead end 3 minutes before its review was posted)
+   [$crall[] | select(.body | test("Review limit reached|[Rr]eview rate limited|rate limited by coderabbit|review in progress by coderabbit") | not)] as $crc |
    # The latest full CodeRabbit review of this commit (thread replies are reviews with an empty body).
    # With only nitpicks it posts no "No actionable comments" summary, just a review without an
    # "Actionable comments posted: N" line (2026-11-08: hyprland-mcp#24 sat unmerged for hours).
@@ -2157,9 +2159,9 @@ query($q:String!,$cursor:String){search(type:ISSUE,query:$q,first:50,after:$curs
         | select(test("(?m)^- "))]
      | join("\n") | .[0:4000]) as $crbody |
    # Clean: no actionable count, and no non-thread findings (if the prompt block is missing, any
-   # failed pre-merge check counts)
-   ($crfull != null and ($crfull.body | test("Actionable comments posted: *[1-9]|Outside diff range comments|Duplicate comments") | not)
-    and $crbody == "" and ($crprompt != null or ($crfull.body | contains("Failed pre-merge checks") | not))) as $crfull_clean |
+   # failed pre-merge check counts). Since 2026-12-31 the count is a link: "posted: [4](<https://...>)".
+   ($crfull != null and ($crfull.body | test("Actionable comments posted: *\\[?[1-9]|Outside diff range comments|Duplicate comments") | not)
+    and $crbody == "" and ($crprompt != null or ($crfull.body | test("Failed pre-merge checks|Pre-merge checks:[^\\n]*Failed") | not))) as $crfull_clean |
    # A commit the owner pushed: not a GitHub merge, and without either bot trailer
    ($c.message // "") as $msg |
    (($par|length) == 1 and ($msg | contains("Generated-By: pr-autopilot") | not)

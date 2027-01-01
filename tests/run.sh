@@ -408,6 +408,20 @@ eq "prs: a fix round sees a thread's later trusted replies" "[coderabbitai]: cor
 SHAPE=plain CRC=coderabbitai-x mkpr;  eq "reviewer id: coderabbitai-x is not a clean CodeRabbit verdict" false "$(pf cr_clean)"
 SHAPE=plain CRC=coderabbitai mkpr;    eq "reviewer id: the real coderabbitai is"                         true  "$(pf cr_clean)"
 SHAPE=plain CRC=xcoderabbitai mkpr;   eq "reviewer id: a suffix match is no better"                      false "$(pf cr_clean)"
+# cr_body <review|comment> <body>: mk.json with just that from CodeRabbit on the head -> "<reviewed> <clean>"
+cr_body() { SHAPE=plain CRC=coderabbitai mkpr; jq --arg k "$1" --arg b "$2" '.data.search.nodes[0] |= (if $k == "comment" then .comments.nodes[0].body = $b
+    else .comments.nodes = [] | .reviews.nodes = [{author:{login:"coderabbitai"},submittedAt:"2026-12-19T10:45:00Z",commit:{oid:"h1h1"},body:$b}] end)' "$W/mk.json" > "$W/mk2.json"
+  PRS_RAW=$W/mk2.json load_prs 2>/dev/null | jq -r '.[0] | "\(.cr_reviewed_head) \(.cr_clean)"'; }
+cr_range='Reviewing files that changed from the base of the PR and between b0b0 and h1h1.'
+cr_busy='<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->'$'\n> Currently processing new changes in this PR.\n'
+eq "coderabbit: a review still running is not a review" "false false" "$(cr_body comment "$cr_busy$cr_range")"
+eq "coderabbit: ...not even with an older clean verdict in it" "false false" "$(cr_body comment "$cr_busy$cr_range No actionable comments were generated in the recent review.")"
+eq "coderabbit: the same summary once it is done"        "true false"  "$(cr_body comment "$cr_range")"
+eq "coderabbit: a linked count of findings is not clean" "true false"  "$(cr_body review '#### Actionable comments posted: [1](<https://app.coderabbit.ai/x>)')"
+eq "coderabbit: ...nor one of two digits"                "true false"  "$(cr_body review '#### Actionable comments posted: [12](<https://app.coderabbit.ai/x>)')"
+eq "coderabbit: a plain count of findings is not clean"  "true false"  "$(cr_body review '**Actionable comments posted: 2**')"
+eq "coderabbit: no findings is clean, linked or plain"   "true true true true" "$(cr_body review '#### Actionable comments posted: [0](<https://app.coderabbit.ai/x>)') $(cr_body review '**Actionable comments posted: 0**')"
+eq "coderabbit: a failed pre-merge check in the new layout is not clean" "true false" "$(cr_body review '<summary><strong>Pre-merge checks: <sup><img alt="Failed" title="Failed"></sup> 1</strong></summary>')"
 SHAPE=plain CLA=claude-x mkpr
 eq "reviewer id: claude-x is not a clean Claude verdict"   false "$(pf claude_clean)"
 eq "reviewer id: claude-x review is not done"              false "$(pf claude_done)"
