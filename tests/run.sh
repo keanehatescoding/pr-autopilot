@@ -2418,7 +2418,7 @@ eq "outage: one model's 502 isn't scored and rests only that model"         "3|k
 eq "outage: three models down is the agent's problem: alert"                "333|kilo_a kilo_b kilo_c |agent-down kilo " "$(out_run "$o_502" trial-easy kilo:a kilo:b kilo:c)"
 eq "outage: a good run in between clears the count"                         "3303|kilo_a kilo_b kilo_c |"               "$(out_run "$o_502" trial-easy kilo:a kilo:b kilo:good kilo:c)"
 eq "outage: a trial the model itself failed is still scored"                "1||"                                       "$(out_run '{"type":"text","x":1}' trial-easy kilo:a)"
-eq "outage: real work still counts the attempt, and a refused account alerts" "1 agent-down kilo" \
+eq "outage: real work is not blamed, and a refused account alerts" "3 agent-down kilo" \
    "$(r=$(out_run "$o_gate" fix-x kilo:a); echo "${r%%|*} $(grep -o 'agent-down kilo' <<<"$r")")"
 o_cool() ( STATE=$(mktemp -d); FREE_AGENTS=(kilo:a); list_free_models() { :; }; mkdir -p "$STATE/agentcool"; echo 9999999999 > "$(cool_file kilo:a)"
   free_cool_outage kilo:a access; cat "$(cool_file kilo:a)"; rm -rf "$STATE" )
@@ -2451,8 +2451,8 @@ o_missed() ( MODEL_TRIALS=$W/missed.json; echo '{}' > "$MODEL_TRIALS"; echo 'bro
   FREE_LISTED=(); list_free_models() { printf '%s\n' kilo:a kilo:b; }; printf '%s;' "$(trial_candidates | tr '\n' ' ')"
   trial_missed kilo:a 5; printf '%s;' "$(trial_candidates | tr '\n' ' ')"; trial_missed kilo:a null; cat "$MODEL_TRIALS.missed" )
 eq "outage: a damaged note is ignored, and a score clears the note" "kilo:a kilo:b ;kilo:b kilo:a ;{}" "$(o_missed)"
-eq "outage: an account refused during real work rests all of kilo"  "1|kilo_a kilo_b kilo_c " "$(r=$(out_run "$o_gate" fix-x kilo:a); echo "${r%|*}")"
-eq "outage: ...a 502 there rests only that model"                    "1|kilo_a "               "$(r=$(out_run "$o_502" fix-x kilo:a); echo "${r%|*}")"
+eq "outage: an account refused during real work rests all of kilo"  "3|kilo_a kilo_b kilo_c " "$(r=$(out_run "$o_gate" fix-x kilo:a); echo "${r%|*}")"
+eq "outage: ...a 502 there rests only that model"                    "3|kilo_a "               "$(r=$(out_run "$o_502" fix-x kilo:a); echo "${r%|*}")"
 eq "outage: ...and the selftest leaves the other models alone"       "1|kilo_a "               "$(r=$(out_run "$o_gate" selftest kilo:a); echo "${r%|*}")"
 o_long() ( root=$(mktemp -d); STATE=$root; LOGS=$root; FREE_AGENTS=(kilo:a); mkdir -p "$root/agentcool"; echo 9999999999 > "$(cool_file kilo:a)"
   free_cmd() { FREE_CMD=(true); return 0; }; agent_config() { :; }; log() { :; }; notify() { :; }; list_free_models() { :; }
@@ -2487,6 +2487,31 @@ eq "outage: an account refused after a 429 rests all of kilo, alerts, and keeps 
 eq "outage: ...the same after real work"                      "3|kilo_a:long kilo_b:short |agent-down kilo " "$(o_429 "$o_gate" fix-x)"
 eq "outage: ...a 502 after a 429 keeps the longer wait"       "3|kilo_a:long |"                             "$(o_429 "$o_502" trial-easy)"
 eq "outage: ...and a run with only a 429 is just rate-limited" "3|kilo_a:long |"                            "$(o_429 "" trial-easy)"
+
+# outages during real work: not held against the task (up to a limit) or the model
+eq "outage: the fifth one on a task in a day counts as a failed attempt" "33331" "$(r=$(out_run "$o_502" fix-x kilo:a kilo:a kilo:a kilo:a kilo:a); echo "${r%%|*}")"
+eq "outage: a run the model itself failed still counts"                  "1"     "$(r=$(out_run '{"type":"text","x":1}' fix-x kilo:a); echo "${r%%|*}")"
+o_spare() ( STATE=$(mktemp -d); mkdir "$STATE/outages"; n=$(date +%s); printf '%s\n' "$@" | sed "s/^old$/$(( n - 90000 ))/;s/^new$/$(( n - 60 ))/" > "$STATE/outages/fix-x"
+  free_outage_spared fix-x; echo "$? $(grep -c . "$STATE/outages/fix-x") $(free_outage_spared fix-y; echo $?)"; rm -rf "$STATE" )
+eq "outage: only the last day's outages count"          "0 2 0" "$(o_spare old old old old new)"
+eq "outage: the limit is per task"                      "1 4 0" "$(o_spare new new new new)"
+eq "outage: without a place to count, the attempt counts" "1"   "$(STATE=/dev/null free_outage_spared fix-x 2>/dev/null; echo $?)"
+agy_ev() { jq -nc --arg s "$1" --arg e "$2" '{event:"result",result:{status:$s,error:$e,num_turns:0}}'; }
+eq "outage: agy without a login"        access   "$(outage "$(agy_ev ERROR 'authentication failed or timed out')")"
+eq "outage: agy's account check"        access   "$(outage "$(agy_ev ERROR 'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": Filtered')")"
+eq "outage: a model agy doesn't know"   provider "$(outage "$(agy_ev ERROR 'invalid model selection (--model "m" --effort ""): model m is not recognized')")"
+eq "outage: another agy error is none"  ""       "$(outage "$(agy_ev ERROR 'something else')")"
+eq "outage: a good agy run is none"     ""       "$(outage "$(agy_ev SUCCESS 'authentication failed or timed out')")"
+eq "outage: agy went on after an error" ""       "$(outage "$(agy_ev ERROR 'authentication failed or timed out')" '{"event":"step_update","step_update":{}}')"
+# o_runs <line after the finish>...: model_runs over a good run, then a run without a result followed by these lines
+o_runs() ( LOGS=$(mktemp -d); { echo "x 1   starting kilo (m, free): fix-r-1"; echo "x 1   kilo finished: exit=0 tools=3 result=ok"
+  echo "x 2   starting kilo (m, free): fix-r-2"; echo "x 2   kilo finished: exit=1 tools=0 result=none"; printf 'x 2   %s\n' "$@"; } > "$LOGS/2026-12-01.log"
+  model_runs; rm -rf "$LOGS" )
+o_line="kilo (m) could not be reached (provider or network error); not the model's fault"
+eq "outage: not in the model's record"                 "kilo:m 1 1" "$(o_runs "$o_line" "kilo (m) cooling down until 10:00")"
+eq "outage: ...taken out once when also rate-limited"  "kilo:m 1 1" "$(o_runs "$o_line" "kilo (m) cooling down until 10:00 (provider usage limit)")"
+eq "outage: ...or when the attempt counts for the task" "kilo:m 1 1" "$(o_runs "$o_line" "kilo (m) cooling down until 10:00" "free attempt failed (1/2)")"
+eq "outage: a plain failure stays in the record"       "kilo:m 1 2" "$(o_runs "kilo (m) cooling down until 10:00")"
 
 echo "$PASS passed, ${#FAILS[@]} failed  ($SRC)"
 for f in "${FAILS[@]}"; do echo "  FAIL: $f"; done

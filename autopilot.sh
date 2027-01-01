@@ -1330,17 +1330,33 @@ kilo_note_signed_out() { # notify once, then bench the lane until a probe passes
 # free_outage <out.jsonl>: the run ended on an error that says nothing about the model. Prints "access"
 # (kilo refuses the whole account, or can't reach its account service) or "provider" (5xx, lost
 # connection, the model can't be reached), else nothing. Only the last event counts, and only
-# opencode's and kilo's error events: a run that went on after an error is the model's own work.
+# opencode's and kilo's error events and the error agy's own result names (login, eligibility check,
+# unknown model): a run that went on after an error is the model's own work.
 # 2026-12-16 to 12-31: every kilo model failed its trials this way, and each was scored 2.
 free_outage() {
-  jq -rs '[.[] | objects | select(.type | IN("error", "text", "tool", "tool_use", "effect"))] | last
-    | select(.type == "error") | .error | objects
+  jq -rs '[.[] | objects | select((.type | IN("error", "text", "tool", "tool_use", "effect")) or (.event | IN("step_update", "result")))] | last
+    | if .event == "result" then (.result | objects | select(.status == "ERROR") | .error | strings
+        | if test("^authentication failed or timed out|^Eligibility check failed: ") then "access"
+          elif test("^invalid model selection ") then "provider" else empty end)
+      else select(.type == "error") | .error | objects
     | ((.data.message? // .message? // "") | tostring) as $m
     | ((.status? // .data.statusCode? // 0) | tonumber? // 0) as $s
     | if $m | test("Kilo Gateway is unavailable for this account") then "access"
       elif ($s >= 500 and $s < 600) or $s == 402 or .type? == "provider.no-route"
         or ($m | test("^Network connection failed|^Model not found: |Model is unavailable|account changed while this request was in flight"))
-      then "provider" else empty end' "$1" 2>/dev/null
+      then "provider" else empty end end' "$1" 2>/dev/null
+}
+# free_outage_spared <task-key>: true while an outage during this task is not held against it. After
+# FREE_OUTAGE_MAX of them in a day it is a failed attempt again (Claude takes over after FREE_TRIES):
+# an error this task itself brings on would otherwise be retried forever.
+FREE_OUTAGE_MAX=4
+free_outage_spared() {
+  [[ ${AGENT_LEARN:-0} == 1 ]] && return 1
+  local d="$STATE/outages" now recent; now=$(date +%s)
+  mkdir -p "$d" 2>/dev/null; find "$d" -maxdepth 1 -type f -mmin +1440 -delete 2>/dev/null
+  recent=$(awk -v t=$(( now - 86400 )) '$1 > t' "$d/$1" 2>/dev/null)
+  (( $(grep -c . <<<"$recent") < FREE_OUTAGE_MAX )) || return 1
+  write_atomic "$d/$1" "${recent:+$recent$'\n'}$now"   # if this fails the attempt counts, as it always did
 }
 # free_note_outage <agent:model> <access|provider>: alert when it is the whole agent, not one model:
 # at once for "access", else when 3 of its models went down within a day with no good run between.
@@ -1549,6 +1565,8 @@ run_free() {
     # a refused account rests all of the agent's models after real work too, or the next attempt goes to
     # another of them; the selftest leaves cooldowns as they were
     [[ $down == access && $tag != trial* && $tag != selftest ]] && free_cool_outage "$spec" "$down"
+    # model_runs() leaves a run with this line out of the model's record
+    [[ -n $down && $tag != trial* ]] && log "  $agent ($model) could not be reached ($([[ $down == access ]] && echo "account or network" || echo "provider or network error")); not the model's fault"
     if [[ -n $down && $tag == trial* ]]; then   # nothing to score: the model never got to work
       free_cool_outage "$spec" "$down"
       log "  $agent ($model) could not be reached ($([[ $down == access ]] && echo "account or network: all $agent models wait" || echo "provider or network error")); not the model's fault, retried in ${FREE_COOLDOWN_MIN}m"
@@ -1564,6 +1582,10 @@ run_free() {
     (( up )) || [[ $tag == trial* ]] || notify normal "pr-autopilot: all free agents are failing" \
       "Every free model (${FREE_AGENTS[*]#*:}) errored or returned no result; tasks wait for them or for Claude (1am-7am, budget permitting). Last: $agent on $tag, see $out" "free-agents-down"
     [[ -n $limited ]] && return 3
+    if [[ -n $down && $tag != selftest ]]; then
+      free_outage_spared "$tag" && return 3
+      log "  $FREE_OUTAGE_MAX outages on this task within a day: this one counts as a failed attempt"
+    fi
     return 1
   fi
   [[ ${AGENT_LEARN:-0} == 1 ]] || rm -f "$STATE/agentdown/${agent}_"*   # the agent works: earlier outages are over
@@ -3610,7 +3632,7 @@ model_live_stats() {
     NF == 3 { ok = $2 - pen[$1]; if (ok < 0) ok = 0; printf "%s %g %d\n", $1, ok, $3 }' <<<"$runs"
 }
 # model_runs: "<agent:model> <ok> <runs>" from the last 14 days of real work (not trials or
-# selftests). A run cut short by the provider usage limit is not the model's fault, so not counted.
+# selftests). A run cut short by the provider usage limit or an outage is not the model's fault, so not counted.
 model_runs() {
   local files=()
   mapfile -t files < <(find "$LOGS" -maxdepth 1 -name '20*.log' -mtime -14 | sort)
@@ -3626,7 +3648,7 @@ model_runs() {
     # the harness rejected the work it reported (no changes, protected paths, ...): 2026-11-09 beam
     # claimed a fix it never made and still counted as a success
     last != "" && /   free attempt failed \(/ { if (lastok) { ok[last]--; lastok = 0 }; last = ""; next }
-    last != "" && /cooling down until .*provider usage limit/ { if (!lastok) n[last]--; last = ""; next }
+    last != "" && (/cooling down until .*provider usage limit/ || /\) could not be reached \(/) { if (!lastok) n[last]--; last = ""; next }
     END { for (k in n) if (n[k] > 0) print k, ok[k] + 0, n[k] }' "${files[@]}"
 }
 
